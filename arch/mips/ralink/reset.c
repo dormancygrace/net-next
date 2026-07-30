@@ -18,18 +18,27 @@
 /* Reset Control */
 #define SYSC_REG_RESET_CTRL	0x034
 
+#define RSTCTL_RESET_PPE	BIT(31)
 #define RSTCTL_RESET_PCI	BIT(26)
+#define RSTCTL_RESET_ESW	BIT(23)
+#define RSTCTL_RESET_FE		BIT(21)
 #define RSTCTL_RESET_SYSTEM	BIT(0)
 
 static void ralink_restart(char *command)
 {
+	u32 reset = RSTCTL_RESET_SYSTEM;
+
 	if (IS_ENABLED(CONFIG_PCI)) {
 		rt_sysc_m32(0, RSTCTL_RESET_PCI, SYSC_REG_RESET_CTRL);
 		mdelay(50);
 	}
 
 	local_irq_disable();
-	rt_sysc_w32(RSTCTL_RESET_SYSTEM, SYSC_REG_RESET_CTRL);
+	if (ralink_soc == MT762X_SOC_MT7620A ||
+	    ralink_soc == MT762X_SOC_MT7620N)
+		reset |= RSTCTL_RESET_PPE | RSTCTL_RESET_ESW | RSTCTL_RESET_FE;
+
+	rt_sysc_w32(reset, SYSC_REG_RESET_CTRL);
 	unreachable();
 }
 

@@ -4517,6 +4517,8 @@ static int mtk_free_dev(struct mtk_eth *eth)
 			unregister_netdevice_notifier(&mac->device_notifier);
 		phylink_destroy(mac->phylink);
 		free_netdev(eth->netdev[i]);
+		eth->netdev[i] = NULL;
+		eth->mac[i] = NULL;
 	}
 
 	for (i = 0; i < ARRAY_SIZE(eth->dsa_meta); i++) {
@@ -4528,21 +4530,35 @@ static int mtk_free_dev(struct mtk_eth *eth)
 	return 0;
 }
 
-static int mtk_unreg_dev(struct mtk_eth *eth)
+static void mtk_free_irqs(struct mtk_eth *eth)
 {
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SHARED_INT)) {
+		devm_free_irq(eth->dev, eth->irq[MTK_FE_IRQ_SHARED], eth);
+	} else {
+		devm_free_irq(eth->dev, eth->irq[MTK_FE_IRQ_TX], eth);
+		devm_free_irq(eth->dev, eth->irq[MTK_FE_IRQ_RX], eth);
+	}
+}
+
+static void mtk_unreg_dev(struct mtk_eth *eth)
+{
+	LIST_HEAD(unreg_list);
 	int i;
 
+	/* The monitor and TX watchdog can both queue a reset. */
+	disable_delayed_work_sync(&eth->reset.monitor_work);
+	disable_work_sync(&eth->pending_work);
+
+	/* Stop all users of the shared DMA before the first ndo_uninit. */
+	rtnl_lock();
 	for (i = 0; i < MTK_MAX_DEVS; i++) {
-		if (!eth->netdev[i])
-			continue;
+		struct net_device *dev = eth->netdev[i];
 
-		if (eth->netdev[i]->reg_state != NETREG_REGISTERED)
-			continue;
-
-		unregister_netdev(eth->netdev[i]);
+		if (dev && dev->reg_state == NETREG_REGISTERED)
+			unregister_netdevice_queue(dev, &unreg_list);
 	}
-
-	return 0;
+	unregister_netdevice_many(&unreg_list);
+	rtnl_unlock();
 }
 
 static void mtk_sgmii_destroy(struct mtk_eth *eth)
@@ -4551,17 +4567,6 @@ static void mtk_sgmii_destroy(struct mtk_eth *eth)
 
 	for (i = 0; i < MTK_MAX_DEVS; i++)
 		mtk_pcs_lynxi_destroy(eth->sgmii_pcs[i]);
-}
-
-static int mtk_cleanup(struct mtk_eth *eth)
-{
-	mtk_sgmii_destroy(eth);
-	mtk_unreg_dev(eth);
-	mtk_free_dev(eth);
-	cancel_work_sync(&eth->pending_work);
-	cancel_delayed_work_sync(&eth->reset.monitor_work);
-
-	return 0;
 }
 
 static int mtk_get_link_ksettings(struct net_device *ndev,
@@ -5335,6 +5340,8 @@ static int mtk_probe(struct platform_device *pdev)
 		err = devm_request_irq(eth->dev, eth->irq[MTK_FE_IRQ_RX],
 				       mtk_handle_irq_rx, 0,
 				       dev_name(eth->dev), eth);
+		if (err)
+			devm_free_irq(eth->dev, eth->irq[MTK_FE_IRQ_TX], eth);
 	}
 	if (err)
 		goto err_free_dev;
@@ -5343,7 +5350,7 @@ static int mtk_probe(struct platform_device *pdev)
 	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628)) {
 		err = mtk_mdio_init(eth);
 		if (err)
-			goto err_free_dev;
+			goto err_free_irqs;
 	}
 
 	if (eth->soc->offload_version) {
@@ -5406,21 +5413,21 @@ static int mtk_probe(struct platform_device *pdev)
 err_unreg_netdev:
 	mtk_unreg_dev(eth);
 err_deinit_ppe:
-	/* A netdev opened while probe was still registering can have queued
-	 * the frame-engine reset worker, which takes rtnl and drives the
-	 * hardware; cancel it before anything below is torn down.
-	 */
-	cancel_work_sync(&eth->pending_work);
+	mtk_ppe_deinit(eth);
+	mtk_mdio_cleanup(eth);
+err_free_irqs:
+	mtk_free_irqs(eth);
 	if (eth->dummy_dev) {
 		netif_napi_del(&eth->tx_napi);
 		netif_napi_del(&eth->rx_napi);
 		free_netdev(eth->dummy_dev);
 	}
-	mtk_ppe_deinit(eth);
-	mtk_mdio_cleanup(eth);
 err_free_dev:
+	mtk_wed_exit();
 	mtk_free_dev(eth);
 	mtk_hw_deinit(eth);
+	goto err_destroy_sgmii;
+
 err_wed_exit:
 	mtk_wed_exit();
 err_destroy_sgmii:
@@ -5432,26 +5439,17 @@ err_destroy_sgmii:
 static void mtk_remove(struct platform_device *pdev)
 {
 	struct mtk_eth *eth = platform_get_drvdata(pdev);
-	struct mtk_mac *mac;
-	int i;
 
-	/* stop all devices to make sure that dma is properly shut down */
-	for (i = 0; i < MTK_MAX_DEVS; i++) {
-		if (!eth->netdev[i])
-			continue;
-		mtk_stop(eth->netdev[i]);
-		mac = netdev_priv(eth->netdev[i]);
-		phylink_disconnect_phy(mac->phylink);
-	}
-
+	mtk_unreg_dev(eth);
 	mtk_wed_exit();
-	mtk_hw_deinit(eth);
-
+	mtk_free_irqs(eth);
 	netif_napi_del(&eth->tx_napi);
 	netif_napi_del(&eth->rx_napi);
-	mtk_cleanup(eth);
+	mtk_free_dev(eth);
+	mtk_sgmii_destroy(eth);
 	free_netdev(eth->dummy_dev);
 	mtk_mdio_cleanup(eth);
+	mtk_hw_deinit(eth);
 }
 
 static const struct mtk_soc_data mt2701_data = {

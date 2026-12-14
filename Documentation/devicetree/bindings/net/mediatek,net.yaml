@@ -11,14 +11,15 @@ maintainers:
   - Felix Fietkau <nbd@nbd.name>
 
 description:
-  The frame engine ethernet controller can be found on MediaTek SoCs. These SoCs
-  have dual GMAC ports.
+  The MediaTek frame engine connects one or more MACs to the packet DMA
+  engine. MT7620 has a single internal link to the integrated switch.
 
 properties:
   compatible:
     enum:
       - mediatek,mt2701-eth
       - mediatek,mt7623-eth
+      - mediatek,mt7620-eth
       - mediatek,mt7621-eth
       - mediatek,mt7622-eth
       - mediatek,mt7629-eth
@@ -139,6 +140,60 @@ properties:
 
 allOf:
   - $ref: ethernet-controller.yaml#
+  - if:
+      properties:
+        compatible:
+          const: mediatek,mt7620-eth
+    then:
+      properties:
+        clocks:
+          maxItems: 1
+        clock-names:
+          items:
+            - const: fe
+        resets:
+          maxItems: 1
+        reset-names:
+          maxItems: 1
+        interrupts:
+          maxItems: 1
+        interrupt-names:
+          maxItems: 1
+        power-domains: false
+        cci-control-port: false
+        mediatek,hifsys: false
+        mediatek,infracfg: false
+        mediatek,sgmiisys: false
+        mediatek,wed-pcie: false
+        mdio-bus: false
+        sram: false
+        mac@0:
+          properties:
+            reg:
+              const: 0
+            phy-mode:
+              const: internal
+            phy-connection-type:
+              const: internal
+            fixed-link:
+              type: object
+              properties:
+                speed:
+                  const: 1000
+              required:
+                - full-duplex
+          anyOf:
+            - required: [ phy-mode ]
+            - required: [ phy-connection-type ]
+          required:
+            - fixed-link
+        mac@1: false
+        mac@2: false
+      required:
+        - resets
+        - reset-names
+        - mac@0
+
   - if:
       properties:
         compatible:
@@ -445,6 +500,7 @@ allOf:
         compatible:
           contains:
             enum:
+              - mediatek,mt7620-eth
               - ralink,rt5350-eth
     then:
       properties:

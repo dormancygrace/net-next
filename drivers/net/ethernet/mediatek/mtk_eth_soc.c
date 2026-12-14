@@ -110,6 +110,37 @@ static const struct mtk_reg_map mt7628_reg_map = {
 	},
 };
 
+/* MT7620 shares the legacy PDMA layout with MT7628, but has a normal
+ * GDMA/CDMA path in front of its integrated gigabit switch.
+ */
+static const struct mtk_reg_map mt7620_reg_map = {
+	.tx_irq_mask		= 0x0a28,
+	.tx_irq_status		= 0x0a20,
+	.pdma = {
+		.rx_ptr		= 0x0900,
+		.rx_cnt_cfg	= 0x0904,
+		.pcrx_ptr	= 0x0908,
+		.glo_cfg	= 0x0a04,
+		.rst_idx	= 0x0a08,
+		.delay_irq	= 0x0a0c,
+		.irq_status	= 0x0a20,
+		.irq_mask	= 0x0a28,
+		.int_grp	= 0x0a50,
+	},
+	.gdm1_cnt		= 0x1300,
+};
+
+#define MT7620_CDMA_CSG_CFG	0x0400
+#define MT7620_GDMA1_FWD_CFG	0x0600
+#define MT7620_RX_DMA_L4_ERR	BIT(22)
+#define MT7620_RX_DMA_IP_ERR	BIT(25)
+#define MT7620_CDMA_CSUM_EN	GENMASK(2, 0)
+#define MT7620_GDMA_FRC_P	GENMASK(2, 0)
+#define MT7620_GDMA_STRPCRC	BIT(16)
+#define MT7620_GDMA_CSUM_EN	GENMASK(22, 20)
+#define MT7620_PDMA_BT_16DWORDS	(2 << 4)
+#define MT7620_RX_DMA_L4_VALID	BIT(23)
+
 static const struct mtk_reg_map mt7986_reg_map = {
 	.tx_irq_mask		= 0x461c,
 	.tx_irq_status		= 0x4618,
@@ -972,7 +1003,7 @@ static void rt5350_mac_link_up(struct phylink_config *config,
 {
 }
 
-/* MT76x8 (rt5350-eth) does not expose any MAC control registers */
+/* The integrated switches on MT76x8 and MT7620 own the MAC controls. */
 static const struct phylink_mac_ops rt5350_phylink_ops = {
 	.mac_config = rt5350_mac_config,
 	.mac_link_down = rt5350_mac_link_down,
@@ -1107,6 +1138,10 @@ static int mtk_set_mac_address(struct net_device *dev, void *p)
 	if (unlikely(test_bit(MTK_RESETTING, &mac->hw->state)))
 		return -EBUSY;
 
+	/* MT7620 keeps the conduit MAC in the integrated switch. */
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
+		return 0;
+
 	spin_lock_bh(&mac->hw->page_lock);
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628)) {
 		mtk_w32(mac->hw, (macaddr[0] << 8) | macaddr[1],
@@ -1130,6 +1165,12 @@ void mtk_stats_update_mac(struct mtk_mac *mac)
 {
 	struct mtk_hw_stats *hw_stats = mac->hw_stats;
 	struct mtk_eth *eth = mac->hw;
+
+	/* MT7620 uses a different MIB layout. The conduit keeps software
+	 * netdev counters.
+	 */
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
+		return;
 
 	u64_stats_update_begin(&hw_stats->syncp);
 
@@ -1214,6 +1255,11 @@ static void mtk_get_stats64(struct net_device *dev,
 	struct mtk_mac *mac = netdev_priv(dev);
 	struct mtk_hw_stats *hw_stats = mac->hw_stats;
 	unsigned int start;
+
+	if (MTK_HAS_CAPS(mac->hw->soc->caps, MTK_SOC_MT7620)) {
+		dev_get_tstats64(dev, storage);
+		return;
+	}
 
 	if (netif_running(dev) && netif_device_present(dev)) {
 		if (spin_trylock_bh(&hw_stats->stats_lock)) {
@@ -2239,6 +2285,23 @@ out:
 	return act;
 }
 
+static bool mtk_rx_csum_valid(struct mtk_eth *eth, struct net_device *dev,
+			      u32 status)
+{
+	if (!(status & eth->soc->rx.dma_l4_valid))
+		return false;
+
+	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
+		return true;
+
+	/* On MT7620 bit 23 can also be set for a bad TCP or UDP packet.
+	 * A descriptor queued with the GDM1 checker off can still be
+	 * pending when RXCSUM is enabled again.
+	 */
+	return (READ_ONCE(dev->features) & NETIF_F_RXCSUM) &&
+	       !(status & (MT7620_RX_DMA_L4_ERR | MT7620_RX_DMA_IP_ERR));
+}
+
 static int mtk_poll_rx(struct napi_struct *napi, int budget,
 		       struct mtk_eth *eth)
 {
@@ -2292,6 +2355,8 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 			default:
 				break;
 			}
+		} else if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+			mac = 0;
 		} else if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628) &&
 			   !(trxd.rxd4 & RX_DMA_SPECIAL_TAG)) {
 			mac = RX_DMA_GET_SPORT(trxd.rxd4) - 1;
@@ -2394,7 +2459,12 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 		skb->dev = netdev;
 		bytes += skb->len;
 
-		if (mtk_is_netsys_v3_or_greater(eth)) {
+		if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+			/* RXD4 has no usable flow hash with PPE disabled. */
+			reason = 0;
+			hash = 0;
+			rxdcsum = &trxd.rxd4;
+		} else if (mtk_is_netsys_v3_or_greater(eth)) {
 			reason = FIELD_GET(MTK_RXD5_PPE_CPU_REASON, trxd.rxd5);
 			hash = trxd.rxd5 & MTK_RXD5_FOE_ENTRY;
 			if (hash != MTK_RXD5_FOE_ENTRY)
@@ -2410,16 +2480,19 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 			rxdcsum = &trxd.rxd4;
 		}
 
-		if (*rxdcsum & eth->soc->rx.dma_l4_valid)
+		if (mtk_rx_csum_valid(eth, netdev, *rxdcsum))
 			skb->ip_summed = CHECKSUM_UNNECESSARY;
 		else
 			skb_checksum_none_assert(skb);
+		if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
+			dev_sw_netstats_rx_add(netdev, skb->len);
 		skb->protocol = eth_type_trans(skb, netdev);
 
 		/* When using VLAN untagging in combination with DSA, the
 		 * hardware treats the MTK special tag as a VLAN and untags it.
 		 */
-		if (mtk_is_netsys_v1(eth) && (trxd.rxd2 & RX_DMA_VTAG) &&
+		if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620) &&
+		    mtk_is_netsys_v1(eth) && (trxd.rxd2 & RX_DMA_VTAG) &&
 		    netdev_uses_dsa(netdev)) {
 			unsigned int port = RX_DMA_VPID(trxd.rxd3) & GENMASK(2, 0);
 
@@ -2498,6 +2571,9 @@ mtk_poll_tx_done(struct mtk_eth *eth, struct mtk_poll_state *state, u8 mac,
 	dev = eth->netdev[mac];
 	if (!dev)
 		return;
+
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
+		dev_sw_netstats_tx_add(dev, 1, bytes);
 
 	txq = netdev_get_tx_queue(dev, skb_get_queue_mapping(skb));
 	if (state->txq == txq) {
@@ -2680,7 +2756,8 @@ static int mtk_napi_rx(struct napi_struct *napi, int budget)
 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
 	int rx_done_total = 0;
 
-	mtk_handle_status_irq(eth);
+	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
+		mtk_handle_status_irq(eth);
 
 	do {
 		int rx_done;
@@ -2747,7 +2824,7 @@ static int mtk_tx_alloc(struct mtk_eth *eth)
 		}
 	}
 
-	/* On MT7688 (PDMA only) this driver uses the ring->dma structs
+	/* On PDMA-only SoCs this driver uses the ring->dma structs
 	 * only as the framework. The real HW descriptors are the PDMA
 	 * descriptors in ring->dma_pdma.
 	 */
@@ -3272,7 +3349,14 @@ static netdev_features_t mtk_fix_features(struct net_device *dev,
 
 static int mtk_set_features(struct net_device *dev, netdev_features_t features)
 {
+	struct mtk_mac *mac = netdev_priv(dev);
 	netdev_features_t diff = dev->features ^ features;
+
+	if (MTK_HAS_CAPS(mac->hw->soc->caps, MTK_SOC_MT7620) &&
+	    (diff & NETIF_F_RXCSUM) && netif_running(dev))
+		mtk_m32(mac->hw, MT7620_GDMA_CSUM_EN,
+			features & NETIF_F_RXCSUM ? MT7620_GDMA_CSUM_EN : 0,
+			MT7620_GDMA1_FWD_CFG);
 
 	if ((diff & NETIF_F_LRO) && !(features & NETIF_F_LRO))
 		mtk_hwlro_netdev_disable(dev);
@@ -3412,7 +3496,9 @@ static void mtk_tx_timeout(struct net_device *dev, unsigned int txqueue)
 	if (test_bit(MTK_RESETTING, &eth->state))
 		return;
 
-	if (!mtk_hw_reset_check(eth))
+	/* MT7620 FE interrupt status does not contain the NETSYS error bits. */
+	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620) &&
+	    !mtk_hw_reset_check(eth))
 		return;
 
 	eth->netdev[mac->id]->stats.tx_errors++;
@@ -3527,11 +3613,36 @@ static void mtk_poll_controller(struct net_device *dev)
 }
 #endif
 
+static void mtk_set_mcr_max_rx(struct mtk_mac *mac, u32 val);
+static void mtk_dim_rx(struct work_struct *work);
+static void mtk_dim_tx(struct work_struct *work);
+
+/* Let the CDMA generate TX checksums only where the offload is offered. */
+static void mtk_mt7620_csum_gen(struct mtk_eth *eth)
+{
+	bool on = eth->netdev[0] &&
+		  (eth->netdev[0]->hw_features & NETIF_F_IP_CSUM);
+
+	mtk_m32(eth, MT7620_CDMA_CSUM_EN, on ? MT7620_CDMA_CSUM_EN : 0,
+		MT7620_CDMA_CSG_CFG);
+}
+
+static int mt7620_reset_fe(struct mtk_eth *eth);
+
 static int mtk_start_dma(struct mtk_eth *eth)
 {
 	u32 val, rx_2b_offset = (NET_IP_ALIGN == 2) ? MTK_RX_2B_OFFSET : 0;
 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
 	int err;
+
+	if (eth->fe_reset_pending) {
+		err = mt7620_reset_fe(eth);
+		if (err)
+			return err;
+		eth->fe_reset_pending = false;
+		if (eth->tx_ring.dma)
+			mtk_dma_free(eth);
+	}
 
 	err = mtk_dma_init(eth);
 	if (err) {
@@ -3557,6 +3668,16 @@ static int mtk_start_dma(struct mtk_eth *eth)
 			MTK_RX_DMA_EN | rx_2b_offset |
 			MTK_RX_BT_32DWORDS | MTK_MULTI_EN,
 			reg_map->pdma.glo_cfg);
+	} else if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+		/* Program the reset-sensitive registers before enabling RX. */
+		mtk_dim_rx(&eth->rx_dim.work);
+		mtk_dim_tx(&eth->tx_dim.work);
+		mtk_set_mcr_max_rx(eth->mac[0],
+				   eth->netdev[0]->mtu + MTK_RX_ETH_HLEN);
+		mtk_mt7620_csum_gen(eth);
+		mtk_w32(eth, MTK_TX_WB_DDONE | MTK_TX_DMA_EN |
+			MTK_RX_DMA_EN | rx_2b_offset | MT7620_PDMA_BT_16DWORDS,
+			reg_map->pdma.glo_cfg);
 	} else {
 		mtk_w32(eth, MTK_TX_WB_DDONE | MTK_TX_DMA_EN | MTK_RX_DMA_EN |
 			MTK_MULTI_EN | MTK_PDMA_SIZE_8DWORDS,
@@ -3572,6 +3693,20 @@ static void mtk_gdm_config(struct mtk_eth *eth, u32 id, u32 config)
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628))
 		return;
+
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+		if (id)
+			return;
+
+		val = MT7620_GDMA_STRPCRC;
+		if (config == MTK_GDMA_DROP_ALL)
+			val |= MT7620_GDMA_FRC_P;
+		else if (eth->netdev[0]->features & NETIF_F_RXCSUM)
+			val |= MT7620_GDMA_CSUM_EN;
+		mtk_m32(eth, MT7620_GDMA_FRC_P | MT7620_GDMA_CSUM_EN,
+			val, MT7620_GDMA1_FWD_CFG);
+		return;
+	}
 
 	val = mtk_r32(eth, MTK_GDMA_FWD_CFG(id));
 
@@ -3589,6 +3724,22 @@ static void mtk_gdm_config(struct mtk_eth *eth, u32 id, u32 config)
 	mtk_w32(eth, val, MTK_GDMA_FWD_CFG(id));
 }
 
+static int mt7620_reset_fe(struct mtk_eth *eth)
+{
+	int ret;
+
+	ret = reset_control_assert(eth->rst_fe);
+	if (ret)
+		return ret;
+	usleep_range(60, 120);
+	ret = reset_control_deassert(eth->rst_fe);
+	if (ret)
+		return ret;
+	usleep_range(1000, 1200);
+	mtk_gdm_config(eth, 0, MTK_GDMA_DROP_ALL);
+
+	return 0;
+}
 
 static bool mtk_uses_dsa(struct net_device *dev)
 {
@@ -3753,7 +3904,8 @@ static int mtk_open(struct net_device *dev)
 	phylink_start(mac->phylink);
 	netif_tx_start_all_queues(dev);
 
-	if (mtk_is_netsys_v2_or_greater(eth))
+	if (mtk_is_netsys_v2_or_greater(eth) ||
+	    MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
 		return 0;
 
 	if (!mtk_uses_dsa(dev)) {
@@ -3771,7 +3923,7 @@ static int mtk_open(struct net_device *dev)
 	return 0;
 }
 
-static void mtk_stop_dma(struct mtk_eth *eth, u32 glo_cfg)
+static bool mtk_stop_dma(struct mtk_eth *eth, u32 glo_cfg)
 {
 	u32 val;
 	int i;
@@ -3792,6 +3944,17 @@ static void mtk_stop_dma(struct mtk_eth *eth, u32 glo_cfg)
 		}
 		break;
 	}
+	if (i == 10 && MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+		int err = mt7620_reset_fe(eth);
+
+		if (err) {
+			dev_err(eth->dev, "PDMA reset failed: %d\n", err);
+			eth->fe_reset_pending = true;
+			return false;
+		}
+	}
+
+	return true;
 }
 
 static int mtk_stop(struct net_device *dev)
@@ -3831,9 +3994,8 @@ static int mtk_stop(struct net_device *dev)
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
 		mtk_stop_dma(eth, eth->soc->reg_map->qdma.glo_cfg);
-	mtk_stop_dma(eth, eth->soc->reg_map->pdma.glo_cfg);
-
-	mtk_dma_free(eth);
+	if (mtk_stop_dma(eth, eth->soc->reg_map->pdma.glo_cfg))
+		mtk_dma_free(eth);
 
 	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
 		mtk_ppe_stop(eth->ppe[i]);
@@ -3985,6 +4147,18 @@ static void mtk_set_mcr_max_rx(struct mtk_mac *mac, u32 val)
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628))
 		return;
 
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+		u32 jumbo = 0;
+
+		/* The non-jumbo length allowance does not recognize S-tags. */
+		val += 2 * VLAN_HLEN;
+		if (val > ETH_FRAME_LEN + ETH_FCS_LEN)
+			jumbo = BIT(19) | FIELD_PREP(GENMASK(31, 28), 2);
+		mtk_m32(eth, BIT(19) | GENMASK(31, 28), jumbo,
+			MT7620_GDMA1_FWD_CFG);
+		return;
+	}
+
 	mcr_cur = mtk_r32(mac->hw, MTK_MAC_MCR(mac->id));
 	mcr_new = mcr_cur & ~MAC_MCR_MAX_RX_MASK;
 
@@ -4102,7 +4276,8 @@ static bool mtk_hw_check_dma_hang(struct mtk_eth *eth)
 	bool qfsm_hang, qfwd_hang;
 	bool ret = false;
 
-	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628))
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628) ||
+	    MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
 		return false;
 
 	/* WDMA sanity checks */
@@ -4210,6 +4385,16 @@ static int mtk_hw_init(struct mtk_eth *eth, bool reset)
 	if (eth->ethsys)
 		regmap_update_bits(eth->ethsys, ETHSYS_DMA_AG_MAP, dma_mask,
 				   of_dma_is_coherent(eth->dma_dev->of_node) * dma_mask);
+
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+		ret = mt7620_reset_fe(eth);
+		if (ret)
+			goto err_disable_clks;
+
+		mtk_tx_irq_disable(eth, ~0);
+		mtk_rx_irq_disable(eth, ~0);
+		return 0;
+	}
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628)) {
 		ret = device_reset(eth->dev);
@@ -4453,6 +4638,9 @@ static void mtk_prepare_for_reset(struct mtk_eth *eth)
 	u32 val;
 	int i;
 
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
+		return;
+
 	/* set FE PPE ports link down */
 	for (i = MTK_GMAC1_ID;
 	     i <= (mtk_is_netsys_v3_or_greater(eth) ? MTK_GMAC3_ID : MTK_GMAC2_ID);
@@ -4510,7 +4698,11 @@ static void mtk_pending_work(struct work_struct *work)
 	if (eth->dev->pins)
 		pinctrl_select_state(eth->dev->pins->p,
 				     eth->dev->pins->default_state);
-	mtk_hw_init(eth, true);
+	/* Retry a failed MT7620 reset on the next open, before ring setup. */
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
+		eth->fe_reset_pending = true;
+	else
+		mtk_hw_init(eth, true);
 
 	/* restart DMA and enable IRQs */
 	for (i = 0; i < MTK_MAX_DEVS; i++) {
@@ -4523,6 +4715,9 @@ static void mtk_pending_work(struct work_struct *work)
 			dev_close(eth->netdev[i]);
 		}
 	}
+
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
+		goto out_reset;
 
 	/* set FE PPE ports link up */
 	for (i = MTK_GMAC1_ID;
@@ -4537,6 +4732,7 @@ static void mtk_pending_work(struct work_struct *work)
 		mtk_w32(eth, val, MTK_FE_GLO_CFG(i));
 	}
 
+out_reset:
 	clear_bit(MTK_RESETTING, &eth->state);
 
 	mtk_wed_fe_reset_complete();
@@ -4632,7 +4828,8 @@ static void mtk_get_drvinfo(struct net_device *dev,
 
 	strscpy(info->driver, mac->hw->dev->driver->name, sizeof(info->driver));
 	strscpy(info->bus_info, dev_name(mac->hw->dev), sizeof(info->bus_info));
-	info->n_stats = ARRAY_SIZE(mtk_ethtool_stats);
+	info->n_stats = MTK_HAS_CAPS(mac->hw->soc->caps, MTK_SOC_MT7620) ?
+			0 : ARRAY_SIZE(mtk_ethtool_stats);
 }
 
 static u32 mtk_get_msglevel(struct net_device *dev)
@@ -4848,6 +5045,15 @@ static u16 mtk_select_queue(struct net_device *dev, struct sk_buff *skb,
 	return queue;
 }
 
+static const struct ethtool_ops mt7620_ethtool_ops = {
+	.get_link_ksettings	= mtk_get_link_ksettings,
+	.get_drvinfo		= mtk_get_drvinfo,
+	.get_msglevel		= mtk_get_msglevel,
+	.set_msglevel		= mtk_set_msglevel,
+	.get_link		= ethtool_op_get_link,
+	.get_pauseparam		= mtk_get_pauseparam,
+};
+
 static const struct ethtool_ops mtk_ethtool_ops = {
 	.get_link_ksettings	= mtk_get_link_ksettings,
 	.set_link_ksettings	= mtk_set_link_ksettings,
@@ -4907,7 +5113,8 @@ static int mtk_add_mac(struct mtk_eth *eth, struct device_node *np)
 	}
 
 	id = be32_to_cpup(_id);
-	if (id >= MTK_MAX_DEVS) {
+	if (id >= MTK_MAX_DEVS ||
+	    (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620) && id)) {
 		dev_err(eth->dev, "%d is not a valid mac id\n", id);
 		return -EINVAL;
 	}
@@ -5033,6 +5240,16 @@ static int mtk_add_mac(struct mtk_eth *eth, struct device_node *np)
 		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
 			  mac->phylink_config.supported_interfaces);
 
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+		phy_interface_zero(mac->phylink_config.supported_interfaces);
+		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+			  mac->phylink_config.supported_interfaces);
+		mac_ops = &rt5350_phylink_ops;
+		mac->phylink_config.mac_capabilities = MAC_1000FD |
+			MAC_SYM_PAUSE | MAC_ASYM_PAUSE;
+		mac->phylink_config.lpi_capabilities = 0;
+	}
+
 	/* LPI wake-up timing is only verified on MTK_GMAC_EEE SoCs */
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_GMAC_EEE)) {
 		phy_interface_copy(mac->phylink_config.lpi_interfaces,
@@ -5056,6 +5273,8 @@ static int mtk_add_mac(struct mtk_eth *eth, struct device_node *np)
 	mac->phylink = phylink;
 
 	SET_NETDEV_DEV(eth->netdev[id], eth->dev);
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
+		eth->netdev[id]->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	eth->netdev[id]->watchdog_timeo = 5 * HZ;
 	eth->netdev[id]->netdev_ops = &mtk_netdev_ops;
 	eth->netdev[id]->base_addr = (unsigned long)eth->base;
@@ -5067,7 +5286,10 @@ static int mtk_add_mac(struct mtk_eth *eth, struct device_node *np)
 	eth->netdev[id]->vlan_features = eth->soc->hw_features &
 		~NETIF_F_HW_VLAN_CTAG_TX;
 	eth->netdev[id]->features |= eth->soc->hw_features;
-	eth->netdev[id]->ethtool_ops = &mtk_ethtool_ops;
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
+		eth->netdev[id]->ethtool_ops = &mt7620_ethtool_ops;
+	else
+		eth->netdev[id]->ethtool_ops = &mtk_ethtool_ops;
 
 	eth->netdev[id]->irq = eth->irq[MTK_FE_IRQ_SHARED];
 	eth->netdev[id]->dev.of_node = np;
@@ -5197,8 +5419,16 @@ static int mtk_probe(struct platform_device *pdev)
 	if (IS_ERR(eth->base))
 		return PTR_ERR(eth->base);
 
+	/* MT7620 uses PDMA's RX_2B_OFFSET with an aligned DMA address. */
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628))
 		eth->ip_align = NET_IP_ALIGN;
+
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+		eth->rst_fe = devm_reset_control_get_exclusive(eth->dev, "fe");
+		if (IS_ERR(eth->rst_fe))
+			return dev_err_probe(eth->dev, PTR_ERR(eth->rst_fe),
+					     "failed to get FE reset\n");
+	}
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_36BIT_DMA)) {
 		err = dma_set_mask(&pdev->dev, DMA_BIT_MASK(36));
@@ -5223,7 +5453,8 @@ static int mtk_probe(struct platform_device *pdev)
 	eth->tx_dim.mode = DIM_CQ_PERIOD_MODE_START_FROM_EQE;
 	INIT_WORK(&eth->tx_dim.work, mtk_dim_tx);
 
-	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628)) {
+	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628) &&
+	    !MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
 		eth->ethsys = syscon_regmap_lookup_by_phandle(pdev->dev.of_node,
 							      "mediatek,ethsys");
 		if (IS_ERR(eth->ethsys)) {
@@ -5378,8 +5609,9 @@ static int mtk_probe(struct platform_device *pdev)
 	if (err)
 		goto err_free_dev;
 
-	/* No MT7628/88 support yet */
-	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628)) {
+	/* MT7620 MDIO belongs to the integrated switch. */
+	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628) &&
+	    !MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
 		err = mtk_mdio_init(eth);
 		if (err)
 			goto err_free_dev;
@@ -5422,6 +5654,13 @@ static int mtk_probe(struct platform_device *pdev)
 	netif_napi_add(eth->dummy_dev, &eth->tx_napi, mtk_napi_tx);
 	netif_napi_add(eth->dummy_dev, &eth->rx_napi, mtk_napi_rx);
 
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+		if (!eth->netdev[0]) {
+			err = -EINVAL;
+			goto err_unreg_netdev;
+		}
+	}
+
 	for (i = 0; i < MTK_MAX_DEVS; i++) {
 		if (!eth->netdev[i])
 			continue;
@@ -5437,8 +5676,9 @@ static int mtk_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, eth);
-	schedule_delayed_work(&eth->reset.monitor_work,
-			      MTK_DMA_MONITOR_TIMEOUT);
+	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
+		schedule_delayed_work(&eth->reset.monitor_work,
+				      MTK_DMA_MONITOR_TIMEOUT);
 
 	return 0;
 
@@ -5473,6 +5713,12 @@ static void mtk_remove(struct platform_device *pdev)
 	mtk_wed_exit();
 	netif_napi_del(&eth->tx_napi);
 	netif_napi_del(&eth->rx_napi);
+	if (eth->fe_reset_pending && eth->tx_ring.dma) {
+		if (!mt7620_reset_fe(eth))
+			mtk_dma_free(eth);
+		else
+			dev_err(eth->dev, "PDMA busy, keeping buffers\n");
+	}
 	mtk_free_dev(eth);
 	mtk_sgmii_destroy(eth);
 	free_netdev(eth->dummy_dev);
@@ -5730,7 +5976,30 @@ static const struct mtk_soc_data rt5350_data = {
 	},
 };
 
+static const struct mtk_soc_data mt7620_data = {
+	.reg_map = &mt7620_reg_map,
+	.caps = MT7620_CAPS,
+	.required_clks = BIT_ULL(MTK_CLK_FE),
+	.hw_features = NETIF_F_RXCSUM,
+	.version = 1,
+	.tx = {
+		.desc_size = sizeof(struct mtk_tx_dma),
+		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+		.dma_len_offset = 16,
+		.dma_size = MTK_DMA_SIZE(256),
+	},
+	.rx = {
+		.desc_size = sizeof(struct mtk_rx_dma),
+		.irq_done_mask = MTK_RX_DONE_INT,
+		.dma_l4_valid = MT7620_RX_DMA_L4_VALID,
+		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+		.dma_len_offset = 16,
+		.dma_size = MTK_DMA_SIZE(256),
+	},
+};
+
 const struct of_device_id of_mtk_match[] = {
+	{ .compatible = "mediatek,mt7620-eth", .data = &mt7620_data },
 	{ .compatible = "mediatek,mt2701-eth", .data = &mt2701_data },
 	{ .compatible = "mediatek,mt7621-eth", .data = &mt7621_data },
 	{ .compatible = "mediatek,mt7622-eth", .data = &mt7622_data },

@@ -17,6 +17,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/if_vlan.h>
 #include <linux/reset.h>
+#include <linux/sys_soc.h>
 #include <linux/tcp.h>
 #include <linux/interrupt.h>
 #include <linux/pinctrl/devinfo.h>
@@ -33,6 +34,13 @@
 
 #include "mtk_eth_soc.h"
 #include "mtk_wed.h"
+
+/* Older ECOs have a vendor workaround for TX checksum generation. */
+static const struct soc_device_attribute mt7620_tx_offload_match[] = {
+	{ .family = "Ralink", .soc_id = "mt7620[an]", .revision = "*.[5-9]" },
+	{ .family = "Ralink", .soc_id = "mt7620[an]", .revision = "*.1[0-5]" },
+	{ }
+};
 
 static int mtk_msg_level = -1;
 module_param_named(msg_level, mtk_msg_level, int, 0);
@@ -1677,6 +1685,18 @@ static void mtk_tx_set_dma_desc(struct net_device *dev, void *txd,
 		mtk_tx_set_dma_desc_v1(dev, txd, info);
 }
 
+static u32 mt7620_tx_flags(const struct mtk_tx_dma_desc_info *info)
+{
+	u32 flags = 0;
+
+	if (info->csum)
+		flags |= TX_DMA_CHKSUM;
+	if (info->gso)
+		flags |= TX_DMA_TSO;
+
+	return flags;
+}
+
 static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
 		      int tx_num, struct mtk_tx_ring *ring, bool gso)
 {
@@ -1716,6 +1736,8 @@ static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
 		return -ENOMEM;
 
 	mtk_tx_set_dma_desc(dev, itxd, &txd_info);
+	if (MTK_HAS_CAPS(soc->caps, MTK_SOC_MT7620))
+		WRITE_ONCE(itxd_pdma->txd4, mt7620_tx_flags(&txd_info));
 
 	itx_buf->flags |= MTK_TX_FLAGS_SINGLE0;
 	itx_buf->mac_id = mac->id;
@@ -1760,6 +1782,9 @@ static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
 				goto err_dma;
 
 			mtk_tx_set_dma_desc(dev, txd, &txd_info);
+			/* A continuation may have been a first descriptor. */
+			if (MTK_HAS_CAPS(soc->caps, MTK_SOC_MT7620) && new_desc)
+				WRITE_ONCE(txd_pdma->txd4, 0);
 
 			tx_buf = mtk_desc_to_tx_buf(ring, txd,
 						    soc->tx.desc_size);
@@ -3342,6 +3367,29 @@ static int mtk_hwlro_get_fdir_all(struct net_device *dev,
 	cmd->rule_cnt = cnt;
 
 	return 0;
+}
+
+static netdev_features_t mtk_features_check(struct sk_buff *skb,
+					    struct net_device *dev,
+					    netdev_features_t features)
+{
+	struct mtk_mac *mac = netdev_priv(dev);
+
+	features = vlan_features_check(skb, features);
+	if (!MTK_HAS_CAPS(mac->hw->soc->caps, MTK_SOC_MT7620))
+		return features;
+
+	/* The MT7620 checksum engine cannot parse an 802.1ad header. */
+	if (skb->protocol == htons(ETH_P_8021AD) ||
+	    (skb_vlan_tag_present(skb) &&
+	     skb->vlan_proto == htons(ETH_P_8021AD)))
+		features &= ~(NETIF_F_CSUM_MASK | NETIF_F_GSO_MASK);
+
+	/* Only frags are split. Allow for a VLAN header pushed by the core. */
+	if (skb_headlen(skb) > MTK_TX_DMA_BUF_LEN - VLAN_HLEN)
+		features &= ~NETIF_F_GSO_MASK;
+
+	return features;
 }
 
 static netdev_features_t mtk_fix_features(struct net_device *dev,
@@ -5159,6 +5207,7 @@ static const struct net_device_ops mtk_netdev_ops = {
 	.ndo_get_stats64        = mtk_get_stats64,
 	.ndo_fix_features	= mtk_fix_features,
 	.ndo_set_features	= mtk_set_features,
+	.ndo_features_check	= mtk_features_check,
 #ifdef CONFIG_NET_POLL_CONTROLLER
 	.ndo_poll_controller	= mtk_poll_controller,
 #endif
@@ -5172,6 +5221,7 @@ static int mtk_add_mac(struct mtk_eth *eth, struct device_node *np)
 {
 	const struct phylink_mac_ops *mac_ops = &mtk_phylink_ops;
 	const __be32 *_id = of_get_property(np, "reg", NULL);
+	netdev_features_t features = eth->soc->hw_features;
 	phy_interface_t phy_mode;
 	struct phylink *phylink;
 	struct mtk_mac *mac;
@@ -5353,13 +5403,17 @@ static int mtk_add_mac(struct mtk_eth *eth, struct device_node *np)
 	eth->netdev[id]->netdev_ops = &mtk_netdev_ops;
 	eth->netdev[id]->base_addr = (unsigned long)eth->base;
 
-	eth->netdev[id]->hw_features = eth->soc->hw_features;
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620) &&
+	    soc_device_match(mt7620_tx_offload_match))
+		features |= NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM |
+			    NETIF_F_TSO | NETIF_F_TSO6;
+
+	eth->netdev[id]->hw_features = features;
 	if (eth->hwlro)
 		eth->netdev[id]->hw_features |= NETIF_F_LRO;
 
-	eth->netdev[id]->vlan_features = eth->soc->hw_features &
-		~NETIF_F_HW_VLAN_CTAG_TX;
-	eth->netdev[id]->features |= eth->soc->hw_features;
+	eth->netdev[id]->vlan_features = features & ~NETIF_F_HW_VLAN_CTAG_TX;
+	eth->netdev[id]->features |= features;
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
 		eth->netdev[id]->ethtool_ops = &mt7620_ethtool_ops;
 	else

@@ -140,7 +140,10 @@ static const struct mtk_reg_map mt7620_reg_map = {
 #define MT7620_GDMA_STRPCRC	BIT(16)
 #define MT7620_GDMA_CSUM_EN	GENMASK(22, 20)
 #define MT7620_PDMA_BT_16DWORDS	(2 << 4)
+#define MT7620_TX_DMA_FP_BMAP	GENMASK(27, 20)
+#define MT7620_TX_DMA_LAST_PORT	4
 #define MT7620_RX_DMA_L4_VALID	BIT(23)
+#define MT7620_RX_DMA_SP		GENMASK(21, 19)
 
 static const struct mtk_reg_map mt7986_reg_map = {
 	.tx_irq_mask		= 0x461c,
@@ -1700,6 +1703,21 @@ static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
 	int i, n_desc = 1;
 	int queue = skb_get_queue_mapping(skb);
 	int k = 0;
+	u32 pdma_txd4 = 0;
+
+	if (IS_ENABLED(CONFIG_NET_DSA_TAG_MTK_OOB) &&
+	    MTK_HAS_CAPS(soc->caps, MTK_SOC_MT7620) &&
+	    READ_ONCE(eth->mt7620_oob_ports)) {
+		struct metadata_dst *md_dst = skb_metadata_dst(skb);
+
+		if (md_dst && md_dst->type == METADATA_HW_PORT_MUX &&
+		    md_dst->u.port_info.lower_dev == dev &&
+		    md_dst->u.port_info.port_id <= MT7620_TX_DMA_LAST_PORT) {
+			u32 map = BIT(md_dst->u.port_info.port_id);
+
+			pdma_txd4 = FIELD_PREP(MT7620_TX_DMA_FP_BMAP, map);
+		}
+	}
 
 	txq = netdev_get_tx_queue(dev, queue);
 	itxd = ring->next_free;
@@ -1716,6 +1734,8 @@ static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
 		return -ENOMEM;
 
 	mtk_tx_set_dma_desc(dev, itxd, &txd_info);
+	if (MTK_HAS_CAPS(soc->caps, MTK_SOC_MT7620))
+		WRITE_ONCE(itxd_pdma->txd4, pdma_txd4);
 
 	itx_buf->flags |= MTK_TX_FLAGS_SINGLE0;
 	itx_buf->mac_id = mac->id;
@@ -1760,6 +1780,8 @@ static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
 				goto err_dma;
 
 			mtk_tx_set_dma_desc(dev, txd, &txd_info);
+			if (MTK_HAS_CAPS(soc->caps, MTK_SOC_MT7620) && new_desc)
+				WRITE_ONCE(txd_pdma->txd4, pdma_txd4);
 
 			tx_buf = mtk_desc_to_tx_buf(ring, txd,
 						    soc->tx.desc_size);
@@ -2530,6 +2552,18 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
 			dev_sw_netstats_rx_add(netdev, skb->len);
 		skb->protocol = eth_type_trans(skb, netdev);
+
+		if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620) &&
+		    READ_ONCE(eth->mt7620_oob_ports) &&
+		    skb->protocol == htons(ETH_P_XDSA)) {
+			unsigned int port;
+
+			port = FIELD_GET(MT7620_RX_DMA_SP, trxd.rxd4);
+			if (port < ARRAY_SIZE(eth->dsa_meta) &&
+			    eth->dsa_meta[port])
+				skb_dst_set_noref(skb,
+						  &eth->dsa_meta[port]->dst);
+		}
 
 		/* When using VLAN untagging in combination with DSA, the
 		 * hardware treats the MTK special tag as a VLAN and untags it.
@@ -3816,6 +3850,40 @@ static int mtk_dsa_metadata_init(struct mtk_eth *eth)
 	return 0;
 }
 
+/* Track DSA upper devices under RTNL. The fixed MT7620 conduit can be
+ * running before the switch binds, and NAPI can outlive the DSA ports.
+ */
+static int mt7620_oob_event(struct notifier_block *n, unsigned long event,
+			    void *ptr)
+{
+	struct netdev_notifier_changeupper_info *info = ptr;
+	struct mtk_mac *mac = container_of(n, struct mtk_mac, device_notifier);
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	struct mtk_eth *eth = mac->hw;
+	struct dsa_port *dp;
+	unsigned long ports;
+
+	if (event != NETDEV_CHANGEUPPER || dev != eth->netdev[0])
+		return NOTIFY_DONE;
+
+	dp = dsa_port_from_netdev(info->upper_dev);
+	if (IS_ERR(dp) || dp->index > MT7620_TX_DMA_LAST_PORT)
+		return NOTIFY_DONE;
+
+	ports = eth->mt7620_oob_ports;
+	if (info->linking &&
+	    dp->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_MTK_OOB) {
+		/* Other users may also require the dst after we detach. */
+		netif_keep_dst(dev);
+		ports |= BIT(dp->index);
+	} else {
+		ports &= ~BIT(dp->index);
+	}
+	WRITE_ONCE(eth->mt7620_oob_ports, ports);
+
+	return NOTIFY_DONE;
+}
+
 static int mtk_device_event(struct notifier_block *n, unsigned long event, void *ptr)
 {
 	struct mtk_mac *mac = container_of(n, struct mtk_mac, device_notifier);
@@ -4806,7 +4874,7 @@ static int mtk_free_dev(struct mtk_eth *eth)
 		if (!eth->netdev[i])
 			continue;
 		mac = netdev_priv(eth->netdev[i]);
-		if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
+		if (mac->device_notifier.notifier_call)
 			unregister_netdevice_notifier(&mac->device_notifier);
 		phylink_destroy(mac->phylink);
 		free_netdev(eth->netdev[i]);
@@ -5396,6 +5464,14 @@ static int mtk_add_mac(struct mtk_eth *eth, struct device_node *np)
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA)) {
 		mac->device_notifier.notifier_call = mtk_device_event;
 		register_netdevice_notifier(&mac->device_notifier);
+	} else if (IS_ENABLED(CONFIG_NET_DSA_TAG_MTK_OOB) &&
+		   MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+		mac->device_notifier.notifier_call = mt7620_oob_event;
+		err = register_netdevice_notifier(&mac->device_notifier);
+		if (err) {
+			phylink_destroy(mac->phylink);
+			goto free_netdev;
+		}
 	}
 
 	if (mtk_page_pool_enabled(eth))
@@ -5753,6 +5829,11 @@ static int mtk_probe(struct platform_device *pdev)
 		if (!eth->netdev[0]) {
 			err = -EINVAL;
 			goto err_unreg_netdev;
+		}
+		if (IS_ENABLED(CONFIG_NET_DSA_TAG_MTK_OOB)) {
+			err = mtk_dsa_metadata_init(eth);
+			if (err)
+				goto err_unreg_netdev;
 		}
 	}
 

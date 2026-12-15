@@ -1352,6 +1352,7 @@ struct mtk_eth {
 	int				ip_align;
 
 	struct metadata_dst		*dsa_meta[MTK_MAX_DSA_PORTS];
+	unsigned long			mt7620_oob_ports;
 
 	struct mtk_ppe			*ppe[3];
 	struct rhashtable		flow_table;

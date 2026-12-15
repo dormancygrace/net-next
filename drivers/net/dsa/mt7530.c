@@ -43,11 +43,180 @@ struct mt7530_stats_ops {
 	void (*get_rmon_stats)(struct dsa_switch *ds, int port,
 			       struct ethtool_rmon_stats *stats,
 			       const struct ethtool_rmon_hist_range **ranges);
+	void (*link_up)(struct mt7530_priv *priv, int port);
+	void (*link_down)(struct mt7530_priv *priv, int port);
 };
 
 static struct mt753x_pcs *pcs_to_mt753x_pcs(struct phylink_pcs *pcs)
 {
 	return container_of(pcs, struct mt753x_pcs, pcs);
+}
+
+/* MT7620 differences within the MT7530 switch family. */
+#define MT7620_SYSCFG1		0x14
+#define  MT7620_GE2_MODE	GENMASK(15, 14)
+#define  MT7620_GE2_RJ45	FIELD_PREP(MT7620_GE2_MODE, 3)
+#define MT7620_CKGCR		0x3ff0
+#define  MT7620_CKG_TXIDLE	BIT(5)
+#define  MT7620_CKG_RXLPI	BIT(4)
+#define MT7620_MIBCNTEN		0x4800
+#define  MT7620_MIB_CNT_EN	GENMASK(30, 24)
+#define MT7620_GPC1		0x7014
+#define  MT7620_PHY_DIS		GENMASK(28, 24)
+#define  MT7620_PHY_BASE	GENMASK(20, 16)
+#define MT7620_PHY_IAC		0x7004
+#define MT7620_IMR		0x7008
+#define MT7620_ISR		0x700c
+#define MT7620_PPSC		0x7000
+#define MT7620_VTIM(x)		(0x100 + ((x) / 2) * 4)
+#define MT7620_NUM_VLANS		16
+#define MT7620_MAX_MTU		(2048 - ETH_HLEN - ETH_FCS_LEN)
+
+struct mt7620_mib_desc {
+	u16 offset;
+	u8 shift;
+	u32 mask;
+	const char *name;
+	bool private;
+};
+
+static const struct mt7620_mib_desc mt7620_mib[] = {
+	{ 0x10, 0, U16_MAX, "tx_good_packets" },
+	{ 0x10, 16, U16_MAX, "tx_bad_packets" },
+	{ 0x14, 0, U32_MAX, "tx_bad_bytes", true },
+	{ 0x18, 0, U32_MAX, "tx_bytes" },
+	{ 0x1c, 0, U16_MAX, "tx_dropped" },
+	{ 0x20, 0, U16_MAX, "rx_good_packets" },
+	{ 0x20, 16, U16_MAX, "rx_bad_packets" },
+	{ 0x24, 0, U32_MAX, "rx_bad_bytes", true },
+	{ 0x28, 0, U32_MAX, "rx_bytes" },
+	{ 0x2c, 16, U16_MAX, "rx_ctrl_dropped", true },
+	{ 0x2c, 0, U16_MAX, "rx_ingress_dropped", true },
+	{ 0x30, 16, U16_MAX, "rx_arl_dropped", true },
+	{ 0x30, 0, U16_MAX, "rx_filtered", true },
+};
+
+/* Packet counters wrap in about 44 ms on the gigabit CPU port and
+ * 440 ms on 100BASE-T ports. Keep the CPU poll at 20 ms and sample
+ * the remaining ports every tenth tick. Long scheduling delays can still
+ * cause missed wraps.
+ */
+#define MT7620_MIB_POLL_MS 20
+#define MT7620_MIB_PORT_INTERVALS 10
+
+static void mt7620_mib_read_port(struct mt7530_priv *priv, int port)
+{
+	u32 raw[ARRAY_SIZE(mt7620_mib)], val;
+	u32 base = MT7530_PORT_MIB_COUNTER(port);
+	int i;
+
+	lockdep_assert_held(&priv->stats_lock);
+
+	for (i = 0; i < ARRAY_SIZE(mt7620_mib); i++) {
+		const struct mt7620_mib_desc *m = &mt7620_mib[i];
+
+		/* Adjacent counters may share one register. */
+		if (!i || m->offset != mt7620_mib[i - 1].offset) {
+			if (regmap_read(priv->regmap, base + m->offset, &val))
+				return;
+		}
+		raw[i] = (val >> m->shift) & m->mask;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(mt7620_mib); i++) {
+		struct mt7530_mib_counter *counter = &priv->ports[port].mib[i];
+
+		counter->value += (raw[i] - counter->last) & mt7620_mib[i].mask;
+		counter->last = raw[i];
+	}
+}
+
+/* MT7620 has a fast MMIO regmap and dedicated MIB registers. Poll
+ * from softirq context so that indirect MDIO and FDB transactions
+ * cannot hold up the counter reads behind reg_mutex.
+ */
+static enum hrtimer_restart mt7620_mib_poll(struct hrtimer *timer)
+{
+	struct mt7530_priv *priv = container_of(timer, struct mt7530_priv,
+						mib_timer);
+	int port;
+
+	spin_lock(&priv->stats_lock);
+	/* A link flap can rearm the timer before a previous callback
+	 * gets the lock. Leave the new expiration alone in that case.
+	 */
+	if (!priv->mib_ports || hrtimer_is_queued(timer)) {
+		spin_unlock(&priv->stats_lock);
+		return HRTIMER_NORESTART;
+	}
+
+	mt7620_mib_read_port(priv, 6);
+	if (++priv->mib_port_intervals == MT7620_MIB_PORT_INTERVALS) {
+		for_each_set_bit(port, &priv->mib_ports, MT7530_NUM_PHYS)
+			mt7620_mib_read_port(priv, port);
+		priv->mib_port_intervals = 0;
+	}
+	hrtimer_forward_now(timer, ms_to_ktime(MT7620_MIB_POLL_MS));
+	spin_unlock(&priv->stats_lock);
+
+	return HRTIMER_RESTART;
+}
+
+static void mt7620_mib_link_up(struct mt7530_priv *priv, int port)
+{
+	spin_lock_bh(&priv->stats_lock);
+	if (!priv->mib_ports) {
+		priv->mib_port_intervals = 0;
+		hrtimer_start(&priv->mib_timer, ms_to_ktime(MT7620_MIB_POLL_MS),
+			      HRTIMER_MODE_REL_SOFT);
+	}
+	priv->mib_ports |= BIT(port);
+	spin_unlock_bh(&priv->stats_lock);
+}
+
+static void mt7620_mib_link_down(struct mt7530_priv *priv, int port)
+{
+	spin_lock_bh(&priv->stats_lock);
+	if (priv->mib_ports & BIT(port)) {
+		mt7620_mib_read_port(priv, port);
+		priv->mib_ports &= ~BIT(port);
+		if (!priv->mib_ports) {
+			mt7620_mib_read_port(priv, 6);
+			/* A running callback checks mib_ports itself. */
+			hrtimer_try_to_cancel(&priv->mib_timer);
+		}
+	}
+	spin_unlock_bh(&priv->stats_lock);
+}
+
+static void mt7620_get_stats64(struct dsa_switch *ds, int port,
+			       struct rtnl_link_stats64 *stats)
+{
+	struct mt7530_priv *priv = ds->priv;
+	struct mt7530_mib_counter *m = priv->ports[port].mib;
+
+	spin_lock_bh(&priv->stats_lock);
+	stats->tx_packets = m[0].value;
+	stats->tx_errors = m[1].value;
+	stats->tx_bytes = m[3].value - m[0].value * ETH_FCS_LEN;
+	stats->tx_dropped = m[4].value;
+	stats->rx_packets = m[5].value;
+	stats->rx_errors = m[6].value;
+	stats->rx_bytes = m[8].value - m[5].value * ETH_FCS_LEN;
+	stats->rx_dropped = m[9].value + m[10].value +
+			    m[11].value + m[12].value;
+	spin_unlock_bh(&priv->stats_lock);
+}
+
+static void mt7620_mac_port_get_caps(struct dsa_switch *ds, int port,
+				     struct phylink_config *config)
+{
+	if (port == 6 || port < MT7530_NUM_PHYS) {
+		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+			  config->supported_interfaces);
+		config->mac_capabilities |= port == 6 ? MAC_1000FD :
+			MAC_10 | MAC_100;
+	}
 }
 
 /* String, offset, and register size in bytes if different from 4 bytes */
@@ -706,6 +875,51 @@ mt753x_phy_write_c45(struct mii_bus *bus, int port, int devad, int regnum,
 	return priv->info->phy_write_c45(priv, port, devad, regnum, val);
 }
 
+/* Only user ports report standard counters through rtnl_link_stats64. */
+static bool mt7620_mib_visible(struct dsa_switch *ds, int port, int i)
+{
+	return dsa_is_cpu_port(ds, port) || mt7620_mib[i].private;
+}
+
+static void mt7620_get_strings(struct dsa_switch *ds, int port, u32 stringset,
+			       u8 *data)
+{
+	int i;
+
+	if (stringset != ETH_SS_STATS)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(mt7620_mib); i++)
+		if (mt7620_mib_visible(ds, port, i))
+			ethtool_puts(&data, mt7620_mib[i].name);
+}
+
+static int mt7620_get_sset_count(struct dsa_switch *ds, int port, int sset)
+{
+	int count = 0, i;
+
+	if (sset != ETH_SS_STATS)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(mt7620_mib); i++)
+		if (mt7620_mib_visible(ds, port, i))
+			count++;
+
+	return count;
+}
+
+static void mt7620_get_ethtool_stats(struct dsa_switch *ds, int port, u64 *data)
+{
+	struct mt7530_priv *priv = ds->priv;
+	int i;
+
+	spin_lock_bh(&priv->stats_lock);
+	for (i = 0; i < priv->info->num_mib_counters; i++)
+		if (mt7620_mib_visible(ds, port, i))
+			*data++ = priv->ports[port].mib[i].value;
+	spin_unlock_bh(&priv->stats_lock);
+}
+
 static void
 mt7530_get_strings(struct dsa_switch *ds, int port, u32 stringset,
 		   uint8_t *data)
@@ -971,6 +1185,15 @@ static void mt7530_get_eth_ctrl_stats(struct dsa_switch *ds, int port,
 	mt7530_read_port_stats(priv, port, MT7530_PORT_MIB_RX_PAUSE, 1,
 			       &ctrl_stats->MACControlFramesReceived);
 }
+
+static const struct mt7530_stats_ops mt7620_stats_ops = {
+	.get_strings = mt7620_get_strings,
+	.get_ethtool_stats = mt7620_get_ethtool_stats,
+	.get_sset_count = mt7620_get_sset_count,
+	.get_stats64 = mt7620_get_stats64,
+	.link_up = mt7620_mib_link_up,
+	.link_down = mt7620_mib_link_down,
+};
 
 static const struct mt7530_stats_ops mt7530_stats_ops = {
 	.get_strings = mt7530_get_strings,
@@ -1479,8 +1702,10 @@ mt7530_port_change_mtu(struct dsa_switch *ds, int port, int new_mtu)
 	regmap_read(priv->regmap, reg, &val);
 	val &= ~MAX_RX_PKT_LEN_MASK;
 
-	/* Include the Ethernet header, any in-band CPU tag, and FCS. */
-	length = new_mtu + ETH_HLEN + priv->info->tag_len + ETH_FCS_LEN;
+	/* Reserve VLAN headers without exceeding the hardware frame limit. */
+	length = min_t(unsigned int, new_mtu + priv->info->rx_vlan_len,
+		       priv->info->max_mtu);
+	length += ETH_HLEN + priv->info->tag_len + ETH_FCS_LEN;
 	if (length <= priv->info->max_rx_pkt_len0) {
 		val |= MAX_RX_PKT_LEN_1522;
 	} else if (length <= 1536) {
@@ -1592,6 +1817,15 @@ mt7530_port_pre_bridge_flags(struct dsa_switch *ds, int port,
 			     struct switchdev_brport_flags flags,
 			     struct netlink_ext_ack *extack)
 {
+	struct mt7530_priv *priv = ds->priv;
+
+	if (priv->id == ID_MT7620 && (flags.mask & flags.val & BR_ISOLATED) &&
+	    dsa_port_is_vlan_filtering(dsa_to_port(ds, port))) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "Port isolation requires VLAN filtering off");
+		return -EINVAL;
+	}
+
 	if (flags.mask & ~(BR_LEARNING | BR_FLOOD | BR_MCAST_FLOOD |
 			   BR_BCAST_FLOOD | BR_ISOLATED))
 		return -EINVAL;
@@ -1638,6 +1872,17 @@ mt7530_port_bridge_flags(struct dsa_switch *ds, int port,
 	return 0;
 }
 
+/* On MT7620 a VLAN hit overrides the port matrix in fallback mode,
+ * including a hit on VLAN 0. Use only the matrix on unaware ports.
+ */
+static u32 mt7530_bridge_vlan_mode(struct mt7530_priv *priv)
+{
+	if (priv->id == ID_MT7620)
+		return MT7530_PORT_MATRIX_MODE;
+
+	return MT7530_PORT_FALLBACK_MODE;
+}
+
 static int
 mt7530_port_bridge_join(struct dsa_switch *ds, int port,
 			struct dsa_bridge bridge, bool *tx_fwd_offload,
@@ -1646,19 +1891,102 @@ mt7530_port_bridge_join(struct dsa_switch *ds, int port,
 	struct dsa_port *dp = dsa_to_port(ds, port);
 	struct net_device *brport = dsa_port_to_bridge_port(dp);
 	struct mt7530_priv *priv = ds->priv;
+	struct dsa_port *other_dp;
+
+	/* The VLAN and FDB tables are shared. If another bridge is
+	 * offloaded, or this bridge already has a software-only port,
+	 * leave the entire bridge to software.
+	 */
+	if (priv->id == ID_MT7620) {
+		dsa_switch_for_each_user_port(other_dp, ds) {
+			struct net_device *user = other_dp->user;
+			struct net_device *br;
+
+			if (other_dp == dp || !user)
+				continue;
+
+			br = dsa_port_bridge_dev_get(other_dp);
+			if (br && br != bridge.dev)
+				return -EOPNOTSUPP;
+			if (!br &&
+			    netdev_master_upper_dev_get(user) == bridge.dev)
+				return -EOPNOTSUPP;
+		}
+	}
 
 	mutex_lock(&priv->reg_mutex);
 
 	priv->ports[port].isolated = br_port_flag_is_set(brport, BR_ISOLATED);
 	mt7530_update_port_member(priv, port, bridge.dev, true);
 
-	/* Set to fallback mode for independent VLAN learning */
 	regmap_update_bits(priv->regmap, MT7530_PCR_P(port),
-			   PCR_PORT_VLAN_MASK, MT7530_PORT_FALLBACK_MODE);
+			   PCR_PORT_VLAN_MASK, mt7530_bridge_vlan_mode(priv));
 
 	mutex_unlock(&priv->reg_mutex);
 
 	return 0;
+}
+
+/* Each VTIM register maps two table slots. VID 4095 cannot be assigned
+ * by a bridge. Keep slot zero for VLAN-unaware forwarding.
+ */
+static int mt7620_vlan_map(struct mt7530_priv *priv, int slot, u16 vid)
+{
+	unsigned int shift = (slot % 2) * 12;
+
+	return regmap_update_bits(priv->regmap, MT7620_VTIM(slot),
+				  VLAN_VID_MASK << shift, vid << shift);
+}
+
+static int mt7620_vlan_wait_idle(struct mt7530_priv *priv)
+{
+	u32 val;
+
+	/* A previous table operation may have timed out. */
+	return regmap_read_poll_timeout(priv->regmap, MT7530_VTCR, val,
+					!(val & VTCR_BUSY), 20, 20000);
+}
+
+static int mt7620_vlan_find(struct mt7530_priv *priv, u16 vid, bool add,
+			    bool *fresh)
+{
+	int free_slot = -1;
+	int slot, ret;
+	u32 pair = 0, val;
+
+	lockdep_assert_held(&priv->reg_mutex);
+
+	if (!vid || vid >= VLAN_VID_MASK)
+		return -EINVAL;
+
+	ret = mt7620_vlan_wait_idle(priv);
+	if (ret)
+		return ret;
+
+	for (slot = 0; slot < MT7620_NUM_VLANS; slot++) {
+		if (!(slot % 2)) {
+			ret = regmap_read(priv->regmap, MT7620_VTIM(slot),
+					  &pair);
+			if (ret)
+				return ret;
+		} else {
+			pair >>= 12;
+		}
+
+		val = pair & VLAN_VID_MASK;
+		if (slot && val == vid)
+			return slot;
+		if (slot && val == VLAN_VID_MASK && free_slot < 0)
+			free_slot = slot;
+	}
+
+	if (!add)
+		return -ENOENT;
+	if (free_slot < 0)
+		return -ENOSPC;
+
+	*fresh = true;
+	return free_slot;
 }
 
 static int
@@ -1696,6 +2024,12 @@ mt7530_setup_vlan0(struct mt7530_priv *priv)
 	u32 val;
 	int ret;
 
+	if (priv->info->vlan_find) {
+		ret = mt7620_vlan_wait_idle(priv);
+		if (ret)
+			return ret;
+	}
+
 	/* Validate the entry with independent learning, keep the original
 	 * ingress tag attribute.
 	 */
@@ -1724,7 +2058,7 @@ mt7530_port_set_vlan_unaware(struct dsa_switch *ds, int port)
 	if (dsa_port_bridge_dev_get(dsa_to_port(ds, port)))
 		regmap_update_bits(priv->regmap, MT7530_PCR_P(port),
 				   PCR_PORT_VLAN_MASK,
-				   MT7530_PORT_FALLBACK_MODE);
+				   mt7530_bridge_vlan_mode(priv));
 
 	regmap_update_bits(priv->regmap, MT7530_PVC_P(port),
 			   VLAN_ATTR_MASK | PVC_EG_TAG_MASK | ACC_FRM_MASK,
@@ -1812,6 +2146,8 @@ mt7530_port_bridge_leave(struct dsa_switch *ds, int port,
 
 	mt7530_update_port_member(priv, port, bridge.dev, false);
 	priv->ports[port].isolated = false;
+	if (priv->id == ID_MT7620)
+		priv->ports[port].pvid = G0_PORT_VID_DEF;
 
 	/* When a port is removed from the bridge, the port would be set up
 	 * back to the default as is at initial boot which is a VLAN-unaware
@@ -1955,6 +2291,27 @@ mt7530_port_mdb_del(struct dsa_switch *ds, int port,
 	return ret;
 }
 
+/* Security mode forwards by VID alone. Check the whole bridge before
+ * switching the first port to this mode.
+ */
+static bool mt7620_bridge_has_isolated_port(struct dsa_port *dp)
+{
+	struct dsa_port *other_dp;
+
+	dsa_switch_for_each_user_port(other_dp, dp->ds) {
+		struct net_device *brport;
+
+		if (!dsa_port_bridge_same(dp, other_dp))
+			continue;
+
+		brport = dsa_port_to_bridge_port(other_dp);
+		if (br_port_flag_is_set(brport, BR_ISOLATED))
+			return true;
+	}
+
+	return false;
+}
+
 static int
 mt7530_port_vlan_filtering(struct dsa_switch *ds, int port, bool vlan_filtering,
 			   struct netlink_ext_ack *extack)
@@ -1963,6 +2320,15 @@ mt7530_port_vlan_filtering(struct dsa_switch *ds, int port, bool vlan_filtering,
 	struct dsa_port *cpu_dp = dp->cpu_dp;
 
 	if (vlan_filtering) {
+		struct mt7530_priv *priv = ds->priv;
+
+		if (priv->id == ID_MT7620 &&
+		    mt7620_bridge_has_isolated_port(dp)) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "Disable port isolation first");
+			return -EINVAL;
+		}
+
 		/* The port is being kept as VLAN-unaware port when bridge is
 		 * set up with vlan_filtering not being set, Otherwise, the
 		 * port and the corresponding CPU port is required the setup
@@ -2046,20 +2412,61 @@ mt7530_hw_vlan_update(struct mt7530_priv *priv, u16 vid,
 		      struct mt7530_hw_vlan_entry *entry,
 		      mt7530_vlan_op vlan_op)
 {
+	bool mapped = !!priv->info->vlan_find;
+	bool add = vlan_op == mt7530_hw_vlan_add;
+	bool fresh = false;
+	int slot = vid, ret;
 	u32 val;
-	int ret;
 
-	mt7530_vlan_cmd(priv, MT7530_VTCR_RD_VID, vid);
-	ret = regmap_read(priv->regmap, MT7530_VAWD1, &val);
-	if (ret)
-		return ret;
-	entry->old_members = FIELD_GET(PORT_MEM_MASK, val);
+	if (mapped) {
+		slot = priv->info->vlan_find(priv, vid, add, &fresh);
+		if (slot == -ENOENT && !add)
+			return 0;
+		if (slot < 0)
+			return slot;
+	}
+
+	/* A free slot can contain data from a failed or timed-out add.
+	 * Start with no members and replace both words before mapping it.
+	 */
+	if (fresh) {
+		entry->old_members = 0;
+		ret = regmap_write(priv->regmap, MT7530_VAWD2, 0);
+		if (ret)
+			return ret;
+	} else {
+		ret = mt7530_vlan_cmd(priv, MT7530_VTCR_RD_VID, slot);
+		if (ret && mapped)
+			return ret;
+
+		ret = regmap_read(priv->regmap, MT7530_VAWD1, &val);
+		if (ret)
+			return ret;
+
+		/* Retry after the last delete cleared only the table. */
+		if (mapped && !(val & VLAN_VALID)) {
+			if (!add)
+				return priv->info->vlan_map(priv, slot,
+							    VLAN_VID_MASK);
+			val = 0;
+		}
+		entry->old_members = FIELD_GET(PORT_MEM_MASK, val);
+	}
 
 	ret = vlan_op(priv, entry);
 	if (ret)
 		return ret;
 
-	mt7530_vlan_cmd(priv, MT7530_VTCR_WR_VID, vid);
+	ret = mt7530_vlan_cmd(priv, MT7530_VTCR_WR_VID, slot);
+	if (!mapped)
+		return 0;
+	if (ret)
+		return ret;
+
+	if (fresh)
+		return priv->info->vlan_map(priv, slot, vid);
+	if (!add && !(entry->old_members & ~BIT(entry->port)))
+		return priv->info->vlan_map(priv, slot, VLAN_VID_MASK);
 
 	return 0;
 }
@@ -2087,6 +2494,8 @@ mt7530_port_vlan_add(struct dsa_switch *ds, int port,
 	mt7530_hw_vlan_entry_init(&new_entry, port, untagged);
 	ret = mt7530_hw_vlan_update(priv, vlan->vid, &new_entry,
 				    mt7530_hw_vlan_add);
+	if (ret == -ENOSPC)
+		NL_SET_ERR_MSG_MOD(extack, "VLAN table is full");
 	if (ret)
 		goto out;
 
@@ -2174,6 +2583,11 @@ static int mt753x_port_mirror_add(struct dsa_switch *ds, int port,
 	struct mt7530_priv *priv = ds->priv;
 	int monitor_port;
 	u32 val;
+
+	if (priv->id == ID_MT7620 && port == mirror->to_local_port) {
+		NL_SET_ERR_MSG_MOD(extack, "Cannot mirror to source port");
+		return -EOPNOTSUPP;
+	}
 
 	/* Check for existent entry */
 	if ((ingress ? priv->mirror_rx : priv->mirror_tx) & BIT(port))
@@ -2475,8 +2889,10 @@ mt7530_register_mdio(struct mt7530_priv *priv)
 	snprintf(bus->id, MII_BUS_ID_SIZE, KBUILD_MODNAME "-%d", idx++);
 	bus->read = mt753x_phy_read_c22;
 	bus->write = mt753x_phy_write_c22;
-	bus->read_c45 = mt753x_phy_read_c45;
-	bus->write_c45 = mt753x_phy_write_c45;
+	if (priv->info->phy_read_c45 && priv->info->phy_write_c45) {
+		bus->read_c45 = mt753x_phy_read_c45;
+		bus->write_c45 = mt753x_phy_write_c45;
+	}
 	bus->parent = dev;
 	bus->phy_mask = ~ds->phys_mii_mask;
 
@@ -2504,6 +2920,29 @@ static int mt7530_setup_mdio(struct mt7530_priv *priv)
 		return ret;
 
 	return mt7530_register_mdio(priv);
+}
+
+static void mt7620_teardown_mdio(struct mt7530_priv *priv)
+{
+	devres_release_group(priv->dev, priv);
+	priv->ds->user_mii_bus = NULL;
+}
+
+static int mt7620_setup_mdio(struct mt7530_priv *priv)
+{
+	int ret;
+
+	/* DSA can tear down the tree without removing the platform device. */
+	if (!devres_open_group(priv->dev, priv, GFP_KERNEL))
+		return -ENOMEM;
+
+	ret = mt7530_register_mdio(priv);
+	if (ret)
+		mt7620_teardown_mdio(priv);
+	else
+		devres_close_group(priv->dev, priv);
+
+	return ret;
 }
 
 static int
@@ -3149,6 +3588,9 @@ static void mt753x_phylink_mac_link_down(struct phylink_config *config,
 
 	regmap_clear_bits(priv->regmap, MT753X_PMCR_P(dp->index),
 			  PMCR_LINK_SETTINGS_MASK);
+
+	if (priv->info->stats_ops->link_down && dsa_port_is_user(dp))
+		priv->info->stats_ops->link_down(priv, dp->index);
 }
 
 static void mt753x_phylink_mac_link_up(struct phylink_config *config,
@@ -3183,6 +3625,9 @@ static void mt753x_phylink_mac_link_up(struct phylink_config *config,
 	}
 
 	regmap_set_bits(priv->regmap, MT753X_PMCR_P(dp->index), mcr);
+
+	if (priv->info->stats_ops->link_up && dsa_port_is_user(dp))
+		priv->info->stats_ops->link_up(priv, dp->index);
 }
 
 static void mt753x_phylink_mac_disable_tx_lpi(struct phylink_config *config)
@@ -3322,6 +3767,137 @@ static const struct phylink_pcs_ops mt7530_pcs_ops = {
 	.pcs_an_restart = mt7530_pcs_an_restart,
 };
 
+static int mt7620_setup(struct dsa_switch *ds)
+{
+	struct mt7530_priv *priv = ds->priv;
+	int ret, port;
+
+	if (!dsa_is_cpu_port(ds, 6) || !dsa_is_unused_port(ds, 5))
+		return -EINVAL;
+
+	for (port = 0; port < MT7530_NUM_PHYS; port++)
+		if (!dsa_is_unused_port(ds, port) &&
+		    !dsa_is_user_port(ds, port))
+			return -EINVAL;
+
+	priv->sysc = syscon_regmap_lookup_by_phandle(priv->dev->of_node,
+						     "mediatek,sysc");
+	if (IS_ERR(priv->sysc))
+		return PTR_ERR(priv->sysc);
+
+	ret = reset_control_assert(priv->rstc);
+	if (ret)
+		return ret;
+	usleep_range(60, 120);
+	ret = reset_control_deassert(priv->rstc);
+	if (ret)
+		return ret;
+	usleep_range(1000, 1200);
+
+	/* Setup resets the counters, including on reprobe. */
+	hrtimer_setup(&priv->mib_timer, mt7620_mib_poll, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL_SOFT);
+	priv->mib_ports = 0;
+	priv->mib_port_intervals = 0;
+	spin_lock_bh(&priv->stats_lock);
+	for (port = 0; port < MT7530_NUM_PORTS; port++)
+		memset(priv->ports[port].mib, 0,
+		       array_size(priv->info->num_mib_counters,
+				  sizeof(*priv->ports[port].mib)));
+	spin_unlock_bh(&priv->stats_lock);
+
+	/* Route port 4 to the embedded PHY. Leave the PCIe mode alone. */
+	ret = regmap_update_bits(priv->sysc, MT7620_SYSCFG1,
+				 MT7620_GE2_MODE, MT7620_GE2_RJ45);
+	if (ret)
+		return ret;
+
+	regmap_write(priv->regmap, MT7620_IMR, ~0);
+	regmap_write(priv->regmap, MT7620_ISR, GENMASK(6, 0));
+	regmap_clear_bits(priv->regmap, MT7620_CKGCR,
+			  MT7620_CKG_TXIDLE | MT7620_CKG_RXLPI);
+
+	/* GPC1.PHY_BASE takes effect on EPHY reset. */
+	ret = regmap_clear_bits(priv->regmap, MT7620_GPC1,
+				MT7620_PHY_DIS | MT7620_PHY_BASE);
+	if (ret)
+		return ret;
+
+	ret = reset_control_assert(priv->rst_ephy);
+	if (ret)
+		return ret;
+	ret = reset_control_deassert(priv->rst_ephy);
+	if (ret)
+		return ret;
+
+	/* Force mode also forces the link state seen by the switch IRQ.
+	 * Let phylib poll the PHYs and phylink program the resolved settings,
+	 * including manual pause overrides. Keep the SMI clock and preamble.
+	 */
+	regmap_write(priv->regmap, MT7620_PPSC, BIT(30) | (5 << 24));
+	regmap_write(priv->regmap, MT753X_MFC,
+		     BC_FFP(BIT(6)) | UNM_FFP(BIT(6)) | UNU_FFP(BIT(6)) |
+		     MT7530_CPU_EN | MT7530_CPU_PORT(6));
+	/* LOCAL_EN also reflects ordinary flooded frames to their source. */
+	regmap_clear_bits(priv->regmap, MT753X_AGC, LOCAL_EN);
+
+	ds->assisted_learning_on_cpu_port = true;
+	ds->untag_vlan_aware_bridge_pvid = true;
+	ds->mtu_enforcement_ingress = true;
+	ds->ageing_time_min = 2 * 1000;
+	ds->ageing_time_max = (AGE_CNT_MAX + 1) * (AGE_UNIT_MAX + 1) * 1000;
+
+	for (port = 0; port < MT7530_NUM_PORTS; port++) {
+		priv->ports[port].enable = false;
+		priv->ports[port].isolated = false;
+		priv->ports[port].pvid = G0_PORT_VID_DEF;
+		priv->ports[port].pm = port == 6 ?
+			PCR_MATRIX(dsa_user_ports(ds)) : 0;
+		regmap_write(priv->regmap, MT753X_PMCR_P(port),
+			     PMCR_IFG_XMIT(1) | PMCR_MAC_MODE |
+			     MT7530_FORCE_MODE | PMCR_BACKOFF_EN |
+			     PMCR_BACKPR_EN);
+		regmap_update_bits(priv->regmap, MT7530_PCR_P(port),
+				   PCR_MATRIX_MASK | PCR_PORT_VLAN_MASK,
+				   port == 6 ? PCR_MATRIX(dsa_user_ports(ds)) |
+				   MT7530_PORT_FALLBACK_MODE : 0);
+		regmap_set_bits(priv->regmap, MT7530_PSC_P(port), SA_DIS);
+		regmap_write(priv->regmap, MT7530_PVC_P(port),
+			     STAG_VPID(ETH_P_8021Q) |
+			     VLAN_ATTR(MT7530_VLAN_TRANSPARENT) |
+			     PVC_EG_TAG(MT7530_VLAN_EG_CONSISTENT));
+		regmap_update_bits(priv->regmap, MT7530_PPBV1_P(port),
+				   G0_PORT_VID_MASK, 0);
+	}
+
+	regmap_update_bits(priv->regmap, MT7620_GMACCR,
+			   MAX_RX_JUMBO_MASK | MAX_RX_PKT_LEN_MASK,
+			   MAX_RX_JUMBO(2) | MAX_RX_PKT_LEN_JUMBO);
+	regmap_set_bits(priv->regmap, MT7620_MIBCNTEN, MT7620_MIB_CNT_EN);
+
+	/* Clear both the lookup map and the entries behind it. */
+	for (port = 0; port < MT7620_NUM_VLANS; port++) {
+		ret = mt7620_vlan_map(priv, port, port ? VLAN_VID_MASK : 0);
+		if (ret)
+			return ret;
+		ret = regmap_write(priv->regmap, MT7530_VAWD1, 0);
+		if (ret)
+			return ret;
+		ret = regmap_write(priv->regmap, MT7530_VAWD2, 0);
+		if (ret)
+			return ret;
+		ret = mt7530_vlan_cmd(priv, MT7530_VTCR_WR_VID, port);
+		if (ret)
+			return ret;
+	}
+	ret = mt7530_setup_vlan0(priv);
+	if (ret)
+		return ret;
+
+	mt753x_trap_frames(priv);
+	return mt7530_fdb_cmd(priv, MT7530_FDB_FLUSH, NULL);
+}
+
 static int
 mt753x_setup(struct dsa_switch *ds)
 {
@@ -3363,8 +3939,17 @@ mt753x_teardown(struct dsa_switch *ds)
 {
 	struct mt7530_priv *priv = ds->priv;
 
+	if (priv->id == ID_MT7620)
+		hrtimer_cancel(&priv->mib_timer);
 	if (priv->bus)
 		cancel_delayed_work_sync(&priv->stats_work);
+	if (priv->info->teardown_mdio)
+		priv->info->teardown_mdio(priv);
+}
+
+static bool mt753x_support_eee(struct dsa_switch *ds, int port)
+{
+	return phylink_mac_implements_lpi(ds->phylink_mac_ops);
 }
 
 static int mt753x_set_mac_eee(struct dsa_switch *ds, int port,
@@ -3502,6 +4087,9 @@ static int mt753x_setup_tc(struct dsa_switch *ds, int port,
 {
 	struct mt7530_priv *priv = ds->priv;
 
+	if (!priv->info->setup_tc)
+		return -EOPNOTSUPP;
+
 	return priv->info->setup_tc(ds, port, type, type_data);
 }
 
@@ -3529,6 +4117,23 @@ static int mt7988_setup(struct dsa_switch *ds)
 	regmap_write(priv->regmap, MT7530_SYS_CTRL, SYS_CTRL_PHY_RST);
 
 	return mt7531_setup_common(ds);
+}
+
+static int mt753x_port_hsr_join(struct dsa_switch *ds, int port,
+				struct net_device *hsr,
+				struct netlink_ext_ack *extack)
+{
+	struct mt7530_priv *priv = ds->priv;
+
+	/* The mtk-oob metadata selects a single port, so the tagger cannot
+	 * duplicate a frame to both HSR ports.
+	 */
+	if (priv->info->tag_protocol == DSA_TAG_PROTO_MTK_OOB) {
+		NL_SET_ERR_MSG_MOD(extack, "HSR offload is not supported");
+		return -EOPNOTSUPP;
+	}
+
+	return dsa_port_simple_hsr_join(ds, port, hsr, extack);
 }
 
 static const struct dsa_switch_ops mt7530_switch_ops = {
@@ -3566,12 +4171,18 @@ static const struct dsa_switch_ops mt7530_switch_ops = {
 	.port_mirror_add	= mt753x_port_mirror_add,
 	.port_mirror_del	= mt753x_port_mirror_del,
 	.phylink_get_caps	= mt753x_phylink_get_caps,
-	.support_eee		= dsa_supports_eee,
+	.support_eee		= mt753x_support_eee,
 	.set_mac_eee		= mt753x_set_mac_eee,
 	.conduit_state_change	= mt753x_conduit_state_change,
 	.port_setup_tc		= mt753x_setup_tc,
-	.port_hsr_join		= dsa_port_simple_hsr_join,
+	.port_hsr_join		= mt753x_port_hsr_join,
 	.port_hsr_leave		= dsa_port_simple_hsr_leave,
+};
+
+static const struct phylink_mac_ops mt7620_phylink_mac_ops = {
+	.mac_config	= mt753x_phylink_mac_config,
+	.mac_link_down	= mt753x_phylink_mac_link_down,
+	.mac_link_up	= mt753x_phylink_mac_link_up,
 };
 
 static const struct phylink_mac_ops mt753x_phylink_mac_ops = {
@@ -3584,6 +4195,28 @@ static const struct phylink_mac_ops mt753x_phylink_mac_ops = {
 };
 
 const struct mt753x_info mt753x_table[] = {
+	[ID_MT7620] = {
+		.id = ID_MT7620,
+		.stats_ops = &mt7620_stats_ops,
+		.setup_mdio = mt7620_setup_mdio,
+		.teardown_mdio = mt7620_teardown_mdio,
+		.phylink_mac_ops = &mt7620_phylink_mac_ops,
+		.phy_iac = MT7620_PHY_IAC,
+		.gmaccr = MT7620_GMACCR,
+		.max_mtu = MT7620_MAX_MTU,
+		.max_rx_pkt_len0 = ETH_FRAME_LEN + ETH_FCS_LEN,
+		.rx_vlan_len = 2 * VLAN_HLEN,
+		.tag_protocol = DSA_TAG_PROTO_MTK_OOB,
+		.cpu_vlan_egress = MT7530_VLAN_EGRESS_TAG,
+		.reset_name = "esw",
+		.num_mib_counters = ARRAY_SIZE(mt7620_mib),
+		.vlan_find = mt7620_vlan_find,
+		.vlan_map = mt7620_vlan_map,
+		.sw_setup = mt7620_setup,
+		.phy_read_c22 = mt7531_ind_c22_phy_read,
+		.phy_write_c22 = mt7531_ind_c22_phy_write,
+		.mac_port_get_caps = mt7620_mac_port_get_caps,
+	},
 	[ID_MT7621] = {
 		.id = ID_MT7621,
 		.setup_tc = mt7530_setup_tc,
@@ -3745,6 +4378,7 @@ int
 mt7530_probe_common(struct mt7530_priv *priv)
 {
 	struct device *dev = priv->dev;
+	int port;
 
 	priv->ds = devm_kzalloc_obj(dev, *priv->ds);
 	if (!priv->ds)
@@ -3759,6 +4393,17 @@ mt7530_probe_common(struct mt7530_priv *priv)
 	priv->info = of_device_get_match_data(dev);
 	if (!priv->info)
 		return -EINVAL;
+
+	if (priv->info->num_mib_counters) {
+		for (port = 0; port < MT7530_NUM_PORTS; port++) {
+			priv->ports[port].mib =
+				devm_kcalloc(dev, priv->info->num_mib_counters,
+					     sizeof(*priv->ports[port].mib),
+					     GFP_KERNEL);
+			if (!priv->ports[port].mib)
+				return -ENOMEM;
+		}
+	}
 
 	priv->id = priv->info->id;
 	priv->dev = dev;

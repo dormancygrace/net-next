@@ -1694,24 +1694,29 @@ static int
 mt7530_setup_vlan0(struct mt7530_priv *priv)
 {
 	u32 val;
+	int ret;
 
 	/* Validate the entry with independent learning, keep the original
 	 * ingress tag attribute.
 	 */
 	val = IVL_MAC | EG_CON | PORT_MEM(MT7530_ALL_MEMBERS) | FID(FID_BRIDGED) |
 	      VLAN_VALID;
-	regmap_write(priv->regmap, MT7530_VAWD1, val);
-	regmap_write(priv->regmap, MT7530_VAWD2, 0);
+	ret = regmap_write(priv->regmap, MT7530_VAWD1, val);
+	if (ret)
+		return ret;
+	ret = regmap_write(priv->regmap, MT7530_VAWD2, 0);
+	if (ret)
+		return ret;
 
 	return mt7530_vlan_cmd(priv, MT7530_VTCR_WR_VID, 0);
 }
 
-static void
+static int
 mt7530_port_set_vlan_unaware(struct dsa_switch *ds, int port)
 {
 	struct mt7530_priv *priv = ds->priv;
 	bool all_user_ports_removed = true;
-	int i;
+	int i, ret = 0;
 
 	/* This is called after .port_bridge_leave when leaving a VLAN-aware
 	 * bridge. Don't set standalone ports to fallback mode.
@@ -1746,9 +1751,11 @@ mt7530_port_set_vlan_unaware(struct dsa_switch *ds, int port)
 	 */
 	if (all_user_ports_removed) {
 		mutex_lock(&priv->reg_mutex);
-		mt7530_setup_vlan0(priv);
+		ret = mt7530_setup_vlan0(priv);
 		mutex_unlock(&priv->reg_mutex);
 	}
+
+	return ret;
 }
 
 static void
@@ -1963,20 +1970,20 @@ mt7530_port_vlan_filtering(struct dsa_switch *ds, int port, bool vlan_filtering,
 		 */
 		mt7530_port_set_vlan_aware(ds, port);
 		mt7530_port_set_vlan_aware(ds, cpu_dp->index);
-	} else {
-		mt7530_port_set_vlan_unaware(ds, port);
+		return 0;
 	}
 
-	return 0;
+	return mt7530_port_set_vlan_unaware(ds, port);
 }
 
-static void
+static int
 mt7530_hw_vlan_add(struct mt7530_priv *priv,
 		   struct mt7530_hw_vlan_entry *entry)
 {
 	struct dsa_port *dp = dsa_to_port(priv->ds, entry->port);
 	u8 new_members;
 	u32 val;
+	int ret;
 
 	new_members = entry->old_members | BIT(entry->port);
 
@@ -1985,7 +1992,9 @@ mt7530_hw_vlan_add(struct mt7530_priv *priv,
 	 */
 	val = IVL_MAC | VTAG_EN | PORT_MEM(new_members) | FID(FID_BRIDGED) |
 	      VLAN_VALID;
-	regmap_write(priv->regmap, MT7530_VAWD1, val);
+	ret = regmap_write(priv->regmap, MT7530_VAWD1, val);
+	if (ret)
+		return ret;
 
 	/* CPU ports carry tagged VLANs. Switches with an in-band DSA tag
 	 * use stack mode to insert the VLAN header after the special tag.
@@ -1996,56 +2005,63 @@ mt7530_hw_vlan_add(struct mt7530_priv *priv,
 		val = MT7530_VLAN_EGRESS_UNTAG;
 	else
 		val = MT7530_VLAN_EGRESS_TAG;
-	regmap_update_bits(priv->regmap, MT7530_VAWD2,
-			   ETAG_CTRL_P_MASK(entry->port),
-			   ETAG_CTRL_P(entry->port, val));
+	return regmap_update_bits(priv->regmap, MT7530_VAWD2,
+				  ETAG_CTRL_P_MASK(entry->port),
+				  ETAG_CTRL_P(entry->port, val));
 }
 
-static void
+static int
 mt7530_hw_vlan_del(struct mt7530_priv *priv,
 		   struct mt7530_hw_vlan_entry *entry)
 {
 	u8 new_members;
 	u32 val;
+	int ret;
 
 	new_members = entry->old_members & ~BIT(entry->port);
 
-	regmap_read(priv->regmap, MT7530_VAWD1, &val);
+	ret = regmap_read(priv->regmap, MT7530_VAWD1, &val);
+	if (ret)
+		return ret;
 	if (!(val & VLAN_VALID)) {
-		dev_err(priv->dev,
-			"Cannot be deleted due to invalid entry\n");
-		return;
+		dev_err(priv->dev, "Cannot delete invalid VLAN entry\n");
+		return 0;
 	}
 
 	if (new_members) {
 		val = IVL_MAC | VTAG_EN | PORT_MEM(new_members) |
 		      VLAN_VALID;
-		regmap_write(priv->regmap, MT7530_VAWD1, val);
-	} else {
-		regmap_write(priv->regmap, MT7530_VAWD1, 0);
-		regmap_write(priv->regmap, MT7530_VAWD2, 0);
+		return regmap_write(priv->regmap, MT7530_VAWD1, val);
 	}
+
+	ret = regmap_write(priv->regmap, MT7530_VAWD1, 0);
+	if (ret)
+		return ret;
+
+	return regmap_write(priv->regmap, MT7530_VAWD2, 0);
 }
 
-static void
+static int
 mt7530_hw_vlan_update(struct mt7530_priv *priv, u16 vid,
 		      struct mt7530_hw_vlan_entry *entry,
 		      mt7530_vlan_op vlan_op)
 {
 	u32 val;
+	int ret;
 
-	/* Fetch entry */
 	mt7530_vlan_cmd(priv, MT7530_VTCR_RD_VID, vid);
-
-	regmap_read(priv->regmap, MT7530_VAWD1, &val);
-
+	ret = regmap_read(priv->regmap, MT7530_VAWD1, &val);
+	if (ret)
+		return ret;
 	entry->old_members = FIELD_GET(PORT_MEM_MASK, val);
 
-	/* Manipulate entry */
-	vlan_op(priv, entry);
+	ret = vlan_op(priv, entry);
+	if (ret)
+		return ret;
 
-	/* Flush result to hardware */
 	mt7530_vlan_cmd(priv, MT7530_VTCR_WR_VID, vid);
+
+	return 0;
 }
 
 static int
@@ -2057,6 +2073,7 @@ mt7530_port_vlan_add(struct dsa_switch *ds, int port,
 	bool pvid = vlan->flags & BRIDGE_VLAN_INFO_PVID;
 	struct mt7530_hw_vlan_entry new_entry;
 	struct mt7530_priv *priv = ds->priv;
+	int ret = 0;
 
 	mutex_lock(&priv->reg_mutex);
 
@@ -2068,7 +2085,10 @@ mt7530_port_vlan_add(struct dsa_switch *ds, int port,
 		goto skip_vlan_table;
 
 	mt7530_hw_vlan_entry_init(&new_entry, port, untagged);
-	mt7530_hw_vlan_update(priv, vlan->vid, &new_entry, mt7530_hw_vlan_add);
+	ret = mt7530_hw_vlan_update(priv, vlan->vid, &new_entry,
+				    mt7530_hw_vlan_add);
+	if (ret)
+		goto out;
 
 skip_vlan_table:
 
@@ -2098,9 +2118,10 @@ skip_vlan_table:
 				   G0_PORT_VID_MASK, G0_PORT_VID_DEF);
 	}
 
+out:
 	mutex_unlock(&priv->reg_mutex);
 
-	return 0;
+	return ret;
 }
 
 static int
@@ -2109,6 +2130,7 @@ mt7530_port_vlan_del(struct dsa_switch *ds, int port,
 {
 	struct mt7530_hw_vlan_entry target_entry;
 	struct mt7530_priv *priv = ds->priv;
+	int ret = 0;
 
 	mutex_lock(&priv->reg_mutex);
 
@@ -2117,8 +2139,10 @@ mt7530_port_vlan_del(struct dsa_switch *ds, int port,
 		goto skip_vlan_table;
 
 	mt7530_hw_vlan_entry_init(&target_entry, port, 0);
-	mt7530_hw_vlan_update(priv, vlan->vid, &target_entry,
-			      mt7530_hw_vlan_del);
+	ret = mt7530_hw_vlan_update(priv, vlan->vid, &target_entry,
+				    mt7530_hw_vlan_del);
+	if (ret)
+		goto out;
 
 skip_vlan_table:
 	/* PVID is being restored to the default whenever the PVID port
@@ -2137,10 +2161,10 @@ skip_vlan_table:
 				   G0_PORT_VID_MASK, G0_PORT_VID_DEF);
 	}
 
-
+out:
 	mutex_unlock(&priv->reg_mutex);
 
-	return 0;
+	return ret;
 }
 
 static int mt753x_port_mirror_add(struct dsa_switch *ds, int port,

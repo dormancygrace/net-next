@@ -974,7 +974,7 @@ static inline void mt7530_hw_vlan_entry_init(struct mt7530_hw_vlan_entry *e,
 	e->untagged = untagged;
 }
 
-typedef void (*mt7530_vlan_op)(struct mt7530_priv *,
+typedef int (*mt7530_vlan_op)(struct mt7530_priv *,
 			       struct mt7530_hw_vlan_entry *);
 
 struct mt7530_hw_stats {

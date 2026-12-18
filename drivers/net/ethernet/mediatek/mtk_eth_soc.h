@@ -1250,7 +1250,9 @@ struct mtk_soc_data {
  * @dma_dev:		The device pointer used for dma mapping/alloc
  * @base:		The mapped register i/o base
  * @sram_pool:		Pointer to SRAM pool used for DMA descriptor rings
- * @page_lock:		Make sure that register operations are atomic
+ * @page_lock:		Make sure that register operations are atomic. Also
+ *			serializes TX ring access, dma_user updates and TX
+ *			queue wakeups
  * @tx_irq__lock:	Make sure that IRQ register operations are atomic
  * @rx_irq__lock:	Make sure that IRQ register operations are atomic
  * @dim_lock:		Make sure that Net DIM operations are atomic
@@ -1360,7 +1362,9 @@ struct mtk_eth {
  *			SoC
  * @id:			The number of the MAC
  * @interface:		Interface mode kept for detecting change in hw settings
- * @dma_user:		This MAC holds a reference to the shared DMA engine
+ * @dma_user:		This MAC may submit to the shared DMA rings. Written
+ *			under page_lock and cleared before the reference to
+ *			the DMA engine is dropped
  * @of_node:		Our devicetree node
  * @hw:			Backpointer to our main datastruture
  * @prog:		XDP program attached to this MAC

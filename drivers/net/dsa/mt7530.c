@@ -19,6 +19,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
+#include <linux/unaligned.h>
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
 #include <net/dsa.h>
@@ -365,8 +366,8 @@ mt7530_fdb_cmd(struct mt7530_priv *priv, enum mt7530_fdb_cmd cmd, u32 *rsp)
 	/* Additional sanity for read command if the specified
 	 * entry is invalid
 	 */
-	if ((cmd == MT7530_FDB_READ) && (val & ATC_INVALID))
-		return -EINVAL;
+	if (cmd == MT7530_FDB_READ && (val & ATC_INVALID))
+		return -ENOENT;
 
 	if (rsp)
 		*rsp = val;
@@ -421,34 +422,40 @@ mt7530_fdb_read(struct mt7530_priv *priv, struct mt7530_fdb *fdb)
 	fdb->noarp = FIELD_GET(ENT_STATUS_MASK, reg[2]) == STATIC_ENT;
 }
 
-static void
-mt7530_fdb_write(struct mt7530_priv *priv, u16 vid,
-		 u8 port_mask, const u8 *mac,
-		 u8 aging, u8 type)
+static int mt7530_fdb_write(struct mt7530_priv *priv, u16 key, u8 port_mask,
+			    const u8 *mac, u8 aging, u8 type)
 {
-	u32 reg[3] = { 0 };
-	int i;
+	u32 data = FIELD_PREP(AGE_TIMER_MASK, aging) |
+		   FIELD_PREP(PORT_MAP_MASK, port_mask) |
+		   FIELD_PREP(ENT_STATUS_MASK, type);
+	int err;
 
-	reg[1] |= FIELD_PREP(CVID_MASK, vid);
-	reg[1] |= ATA2_IVL;
-	reg[1] |= ATA2_FID(FID_BRIDGED);
-	reg[2] |= FIELD_PREP(AGE_TIMER_MASK, aging);
-	reg[2] |= FIELD_PREP(PORT_MAP_MASK, port_mask);
-	/* STATIC_ENT indicate that entry is static wouldn't
-	 * be aged out and STATIC_EMP specified as erasing an
-	 * entry
-	 */
-	reg[2] |= FIELD_PREP(ENT_STATUS_MASK, type);
-	reg[1] |= FIELD_PREP(MAC_BYTE_5_MASK, mac[5]);
-	reg[1] |= FIELD_PREP(MAC_BYTE_4_MASK, mac[4]);
-	reg[0] |= FIELD_PREP(MAC_BYTE_3_MASK, mac[3]);
-	reg[0] |= FIELD_PREP(MAC_BYTE_2_MASK, mac[2]);
-	reg[0] |= FIELD_PREP(MAC_BYTE_1_MASK, mac[1]);
-	reg[0] |= FIELD_PREP(MAC_BYTE_0_MASK, mac[0]);
+	if (priv->id == ID_MT7620 && !(key & ATA2_IVL) && type == STATIC_ENT)
+		data |= MT7620_ATWD_MY_MAC;
 
-	/* Write array into the ARL table */
-	for (i = 0; i < 3; i++)
-		regmap_write(priv->regmap, MT7530_ATA1 + (i * 4), reg[i]);
+	err = regmap_write(priv->regmap, MT7530_ATA1, get_unaligned_be32(mac));
+	if (err)
+		return err;
+
+	err = regmap_write(priv->regmap, MT7530_ATA2,
+			   (u32)get_unaligned_be16(mac + 4) << 16 | key);
+	if (err)
+		return err;
+
+	return regmap_write(priv->regmap, MT7530_ATWD, data);
+}
+
+/* MT7620 compares SVL FID 0 and IVL VID 0 as the same address key.
+ * Give VLAN-unaware bridges an internal VID outside the user range.
+ */
+static u16 mt7530_bridge_vid(struct mt7530_priv *priv, u16 vid)
+{
+	return priv->id == ID_MT7620 && !vid ? VLAN_VID_MASK : vid;
+}
+
+static u16 mt7530_fdb_bridge_key(struct mt7530_priv *priv, u16 vid)
+{
+	return ATA2_IVL | ATA2_FID(FID_BRIDGED) | mt7530_bridge_vid(priv, vid);
 }
 
 /* Set up switch core clock for MT7530 */
@@ -1917,6 +1924,10 @@ mt7530_port_bridge_join(struct dsa_switch *ds, int port,
 	mutex_lock(&priv->reg_mutex);
 
 	priv->ports[port].isolated = br_port_flag_is_set(brport, BR_ISOLATED);
+	if (priv->id == ID_MT7620)
+		regmap_update_bits(priv->regmap, MT7530_PPBV1_P(port),
+				   G0_PORT_VID_MASK,
+				   G0_PORT_VID(mt7530_bridge_vid(priv, 0)));
 	mt7530_update_port_member(priv, port, bridge.dev, true);
 
 	regmap_update_bits(priv->regmap, MT7530_PCR_P(port),
@@ -1927,8 +1938,8 @@ mt7530_port_bridge_join(struct dsa_switch *ds, int port,
 	return 0;
 }
 
-/* Each VTIM register maps two table slots. VID 4095 cannot be assigned
- * by a bridge. Keep slot zero for VLAN-unaware forwarding.
+/* Each VTIM register maps two table slots. VID 4095 marks free slots
+ * and is reserved in slot zero for VLAN-unaware bridges.
  */
 static int mt7620_vlan_map(struct mt7530_priv *priv, int slot, u16 vid)
 {
@@ -2018,6 +2029,14 @@ mt7530_vlan_cmd(struct mt7530_priv *priv, enum mt7530_vlan_cmd cmd, u16 vid)
 	return 0;
 }
 
+static u16 mt7530_unaware_pvid(struct mt7530_priv *priv, int port)
+{
+	if (dsa_port_bridge_dev_get(dsa_to_port(priv->ds, port)))
+		return mt7530_bridge_vid(priv, 0);
+
+	return 0;
+}
+
 static int
 mt7530_setup_vlan0(struct mt7530_priv *priv)
 {
@@ -2066,9 +2085,10 @@ mt7530_port_set_vlan_unaware(struct dsa_switch *ds, int port)
 			   PVC_EG_TAG(MT7530_VLAN_EG_CONSISTENT) |
 			   MT7530_VLAN_ACC_ALL);
 
-	/* Set PVID to 0 */
+	/* Restore the VLAN-unaware ingress domain. */
 	regmap_update_bits(priv->regmap, MT7530_PPBV1_P(port),
-			   G0_PORT_VID_MASK, G0_PORT_VID_DEF);
+			   G0_PORT_VID_MASK,
+			   G0_PORT_VID(mt7530_unaware_pvid(priv, port)));
 
 	for (i = 0; i < priv->ds->num_ports; i++) {
 		if (i == port)
@@ -2148,6 +2168,9 @@ mt7530_port_bridge_leave(struct dsa_switch *ds, int port,
 	priv->ports[port].isolated = false;
 	if (priv->id == ID_MT7620)
 		priv->ports[port].pvid = G0_PORT_VID_DEF;
+	if (priv->id == ID_MT7620)
+		regmap_update_bits(priv->regmap, MT7530_PPBV1_P(port),
+				   G0_PORT_VID_MASK, G0_PORT_VID_DEF);
 
 	/* When a port is removed from the bridge, the port would be set up
 	 * back to the default as is at initial boot which is a VLAN-unaware
@@ -2159,38 +2182,52 @@ mt7530_port_bridge_leave(struct dsa_switch *ds, int port,
 	mutex_unlock(&priv->reg_mutex);
 }
 
-static int
-mt7530_port_fdb_add(struct dsa_switch *ds, int port,
-		    const unsigned char *addr, u16 vid,
-		    struct dsa_db db)
+static int mt7530_port_fdb_update(struct dsa_switch *ds, int port,
+				  const unsigned char *addr, u16 vid,
+				  struct dsa_db db, bool add)
 {
 	struct mt7530_priv *priv = ds->priv;
-	int ret;
-	u8 port_mask = BIT(port);
+	u16 key = mt7530_fdb_bridge_key(priv, vid);
+	u32 rsp;
+	int err;
+
+	if (priv->id == ID_MT7620 && db.type == DSA_DB_PORT) {
+		if (!dsa_is_cpu_port(ds, port) || vid ||
+		    !is_unicast_ether_addr(addr))
+			return -EOPNOTSUPP;
+
+		/* All standalone ports use SVL with learning disabled. */
+		if (dsa_fdb_present_in_other_db(ds, port, addr, vid, db))
+			return 0;
+
+		key = ATA2_FID(FID_STANDALONE);
+	}
 
 	mutex_lock(&priv->reg_mutex);
-	mt7530_fdb_write(priv, vid, port_mask, addr, -1, STATIC_ENT);
-	ret = mt7530_fdb_cmd(priv, MT7530_FDB_WRITE, NULL);
+	err = mt7530_fdb_write(priv, key, BIT(port), addr, -1,
+			       add ? STATIC_ENT : STATIC_EMP);
+	if (!err)
+		err = mt7530_fdb_cmd(priv, MT7530_FDB_WRITE, &rsp);
 	mutex_unlock(&priv->reg_mutex);
 
-	return ret;
+	if (!err && priv->id == ID_MT7620 && (rsp & ATC_INVALID) && add)
+		return -ENOSPC;
+
+	return err;
+}
+
+static int
+mt7530_port_fdb_add(struct dsa_switch *ds, int port,
+		    const unsigned char *addr, u16 vid, struct dsa_db db)
+{
+	return mt7530_port_fdb_update(ds, port, addr, vid, db, true);
 }
 
 static int
 mt7530_port_fdb_del(struct dsa_switch *ds, int port,
-		    const unsigned char *addr, u16 vid,
-		    struct dsa_db db)
+		    const unsigned char *addr, u16 vid, struct dsa_db db)
 {
-	struct mt7530_priv *priv = ds->priv;
-	int ret;
-	u8 port_mask = BIT(port);
-
-	mutex_lock(&priv->reg_mutex);
-	mt7530_fdb_write(priv, vid, port_mask, addr, -1, STATIC_EMP);
-	ret = mt7530_fdb_cmd(priv, MT7530_FDB_WRITE, NULL);
-	mutex_unlock(&priv->reg_mutex);
-
-	return ret;
+	return mt7530_port_fdb_update(ds, port, addr, vid, db, false);
 }
 
 static int
@@ -2212,6 +2249,8 @@ mt7530_port_fdb_dump(struct dsa_switch *ds, int port,
 	do {
 		if (rsp & ATC_SRCH_HIT) {
 			mt7530_fdb_read(priv, &_fdb);
+			if (priv->id == ID_MT7620 && _fdb.vid == VLAN_VID_MASK)
+				_fdb.vid = 0;
 			/* The ARL table is shared by fdb and mdb entries,
 			 * only report unicast addresses here.
 			 */
@@ -2233,62 +2272,58 @@ err:
 }
 
 static int
-mt7530_port_mdb_add(struct dsa_switch *ds, int port,
-		    const struct switchdev_obj_port_mdb *mdb,
-		    struct dsa_db db)
+mt7530_port_mdb_update(struct dsa_switch *ds, int port,
+		       const struct switchdev_obj_port_mdb *mdb, bool add)
 {
 	struct mt7530_priv *priv = ds->priv;
-	const u8 *addr = mdb->addr;
-	u16 vid = mdb->vid;
+	u16 key = mt7530_fdb_bridge_key(priv, mdb->vid);
 	u8 port_mask = 0;
 	u32 val;
 	int ret;
 
 	mutex_lock(&priv->reg_mutex);
 
-	mt7530_fdb_write(priv, vid, 0, addr, 0, STATIC_EMP);
-	if (!mt7530_fdb_cmd(priv, MT7530_FDB_READ, NULL)) {
-		regmap_read(priv->regmap, MT7530_ATRD, &val);
+	ret = mt7530_fdb_write(priv, key, 0, mdb->addr, 0, STATIC_EMP);
+	if (ret)
+		goto out;
+
+	ret = mt7530_fdb_cmd(priv, MT7530_FDB_READ, NULL);
+	if (!ret) {
+		ret = regmap_read(priv->regmap, MT7530_ATRD, &val);
+		if (ret)
+			goto out;
 		port_mask = FIELD_GET(PORT_MAP_MASK, val);
+	} else if (ret != -ENOENT) {
+		goto out;
 	}
 
-	port_mask |= BIT(port);
-	mt7530_fdb_write(priv, vid, port_mask, addr, -1, STATIC_ENT);
-	ret = mt7530_fdb_cmd(priv, MT7530_FDB_WRITE, NULL);
+	if (add)
+		port_mask |= BIT(port);
+	else
+		port_mask &= ~BIT(port);
 
+	ret = mt7530_fdb_write(priv, key, port_mask, mdb->addr, -1,
+			       port_mask ? STATIC_ENT : STATIC_EMP);
+	if (!ret)
+		ret = mt7530_fdb_cmd(priv, MT7530_FDB_WRITE, NULL);
+out:
 	mutex_unlock(&priv->reg_mutex);
 
 	return ret;
 }
 
 static int
-mt7530_port_mdb_del(struct dsa_switch *ds, int port,
-		    const struct switchdev_obj_port_mdb *mdb,
-		    struct dsa_db db)
+mt7530_port_mdb_add(struct dsa_switch *ds, int port,
+		    const struct switchdev_obj_port_mdb *mdb, struct dsa_db db)
 {
-	struct mt7530_priv *priv = ds->priv;
-	const u8 *addr = mdb->addr;
-	u16 vid = mdb->vid;
-	u8 port_mask = 0;
-	u32 val;
-	int ret;
+	return mt7530_port_mdb_update(ds, port, mdb, true);
+}
 
-	mutex_lock(&priv->reg_mutex);
-
-	mt7530_fdb_write(priv, vid, 0, addr, 0, STATIC_EMP);
-	if (!mt7530_fdb_cmd(priv, MT7530_FDB_READ, NULL)) {
-		regmap_read(priv->regmap, MT7530_ATRD, &val);
-		port_mask = FIELD_GET(PORT_MAP_MASK, val);
-	}
-
-	port_mask &= ~BIT(port);
-	mt7530_fdb_write(priv, vid, port_mask, addr, -1,
-			 port_mask ? STATIC_ENT : STATIC_EMP);
-	ret = mt7530_fdb_cmd(priv, MT7530_FDB_WRITE, NULL);
-
-	mutex_unlock(&priv->reg_mutex);
-
-	return ret;
+static int
+mt7530_port_mdb_del(struct dsa_switch *ds, int port,
+		    const struct switchdev_obj_port_mdb *mdb, struct dsa_db db)
+{
+	return mt7530_port_mdb_update(ds, port, mdb, false);
 }
 
 /* Security mode forwards by VID alone. Check the whole bridge before
@@ -2371,9 +2406,17 @@ mt7530_hw_vlan_add(struct mt7530_priv *priv,
 		val = MT7530_VLAN_EGRESS_UNTAG;
 	else
 		val = MT7530_VLAN_EGRESS_TAG;
+	ret = regmap_update_bits(priv->regmap, MT7530_VAWD2,
+				 ETAG_CTRL_P_MASK(entry->port),
+				 ETAG_CTRL_P(entry->port, val));
+	if (ret || priv->id != ID_MT7620)
+		return ret;
+
+	/* Preserve the VID on the internal PPE link during redirection. */
 	return regmap_update_bits(priv->regmap, MT7530_VAWD2,
-				  ETAG_CTRL_P_MASK(entry->port),
-				  ETAG_CTRL_P(entry->port, val));
+				  ETAG_CTRL_P_MASK(MT7620_PPE_PORT),
+				  ETAG_CTRL_P(MT7620_PPE_PORT,
+					      MT7530_VLAN_EGRESS_TAG));
 }
 
 static int
@@ -2471,6 +2514,22 @@ mt7530_hw_vlan_update(struct mt7530_priv *priv, u16 vid,
 	return 0;
 }
 
+static void mt7530_port_clear_pvid(struct mt7530_priv *priv, int port)
+{
+	struct dsa_port *dp = dsa_to_port(priv->ds, port);
+	u16 vid = 0;
+
+	priv->ports[port].pvid = 0;
+	if (dsa_port_is_vlan_filtering(dp))
+		regmap_update_bits(priv->regmap, MT7530_PVC_P(port),
+				   ACC_FRM_MASK, MT7530_VLAN_ACC_TAGGED);
+	else
+		vid = mt7530_unaware_pvid(priv, port);
+
+	regmap_update_bits(priv->regmap, MT7530_PPBV1_P(port),
+			   G0_PORT_VID_MASK, G0_PORT_VID(vid));
+}
+
 static int
 mt7530_port_vlan_add(struct dsa_switch *ds, int port,
 		     const struct switchdev_obj_port_vlan *vlan,
@@ -2514,17 +2573,7 @@ skip_vlan_table:
 					   G0_PORT_VID_MASK,
 					   G0_PORT_VID(vlan->vid));
 	} else if (vlan->vid && priv->ports[port].pvid == vlan->vid) {
-		/* This VLAN is overwritten without PVID, so unset it */
-		priv->ports[port].pvid = G0_PORT_VID_DEF;
-
-		/* Only accept tagged frames if the port is VLAN-aware */
-		if (dsa_port_is_vlan_filtering(dsa_to_port(ds, port)))
-			regmap_update_bits(priv->regmap, MT7530_PVC_P(port),
-					   ACC_FRM_MASK,
-					   MT7530_VLAN_ACC_TAGGED);
-
-		regmap_update_bits(priv->regmap, MT7530_PPBV1_P(port),
-				   G0_PORT_VID_MASK, G0_PORT_VID_DEF);
+		mt7530_port_clear_pvid(priv, port);
 	}
 
 out:
@@ -2557,18 +2606,8 @@ skip_vlan_table:
 	/* PVID is being restored to the default whenever the PVID port
 	 * is being removed from the VLAN.
 	 */
-	if (priv->ports[port].pvid == vlan->vid) {
-		priv->ports[port].pvid = G0_PORT_VID_DEF;
-
-		/* Only accept tagged frames if the port is VLAN-aware */
-		if (dsa_port_is_vlan_filtering(dsa_to_port(ds, port)))
-			regmap_update_bits(priv->regmap, MT7530_PVC_P(port),
-					   ACC_FRM_MASK,
-					   MT7530_VLAN_ACC_TAGGED);
-
-		regmap_update_bits(priv->regmap, MT7530_PPBV1_P(port),
-				   G0_PORT_VID_MASK, G0_PORT_VID_DEF);
-	}
+	if (priv->ports[port].pvid == vlan->vid)
+		mt7530_port_clear_pvid(priv, port);
 
 out:
 	mutex_unlock(&priv->reg_mutex);
@@ -3841,6 +3880,7 @@ static int mt7620_setup(struct dsa_switch *ds)
 	/* LOCAL_EN also reflects ordinary flooded frames to their source. */
 	regmap_clear_bits(priv->regmap, MT753X_AGC, LOCAL_EN);
 
+	ds->needs_standalone_mac = true;
 	ds->assisted_learning_on_cpu_port = true;
 	ds->untag_vlan_aware_bridge_pvid = true;
 	ds->mtu_enforcement_ingress = true;
@@ -3877,7 +3917,7 @@ static int mt7620_setup(struct dsa_switch *ds)
 
 	/* Clear both the lookup map and the entries behind it. */
 	for (port = 0; port < MT7620_NUM_VLANS; port++) {
-		ret = mt7620_vlan_map(priv, port, port ? VLAN_VID_MASK : 0);
+		ret = mt7620_vlan_map(priv, port, VLAN_VID_MASK);
 		if (ret)
 			return ret;
 		ret = regmap_write(priv->regmap, MT7530_VAWD1, 0);

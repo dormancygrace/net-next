@@ -13,6 +13,7 @@
 #define MT7530_NUM_PHYS			5
 #define MT7530_NUM_FDB_RECORDS		2048
 #define MT7530_ALL_MEMBERS		0xff
+#define MT7620_PPE_PORT			7
 
 #define MTK_HDR_LEN	4
 #define MT7530_MAX_MTU	(15 * 1024 - ETH_HLEN - ETH_FCS_LEN - MTK_HDR_LEN)
@@ -156,6 +157,7 @@ enum mt753x_to_cpu_fw {
 
 /* Register for address table write data */
 #define MT7530_ATWD			0x7c
+#define  MT7620_ATWD_MY_MAC		BIT(23)
 
 /* Register for address table control */
 #define MT7530_ATC			0x80

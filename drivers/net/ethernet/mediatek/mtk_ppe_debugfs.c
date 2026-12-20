@@ -184,10 +184,12 @@ DEFINE_SHOW_ATTRIBUTE(mtk_ppe_debugfs_foe_bind);
 int mtk_ppe_debugfs_init(struct mtk_ppe *ppe, int index)
 {
 	struct dentry *root;
+	char dirname[5];
 
-	snprintf(ppe->dirname, sizeof(ppe->dirname), "ppe%d", index);
+	snprintf(dirname, sizeof(dirname), "ppe%d", index);
 
-	root = debugfs_create_dir(ppe->dirname, NULL);
+	root = debugfs_create_dir(dirname, NULL);
+	ppe->debugfs_dir = root;
 	debugfs_create_file("entries", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_all_fops);
 	debugfs_create_file("bind", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_bind_fops);
 

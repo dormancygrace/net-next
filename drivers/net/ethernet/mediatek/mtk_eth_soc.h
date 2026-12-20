@@ -1205,6 +1205,7 @@ struct mtk_reg_map {
  *				the extra setup for those pins used by GMAC.
  * @hash_offset			Flow table hash offset.
  * @version			SoC version.
+ * @foe_table_shift		Log2 of the FOE table size in 1K entries.
  * @foe_entry_size		Foe table entry size.
  * @has_accounting		Bool indicating support for accounting of
  *				offloaded flows.
@@ -1222,6 +1223,7 @@ struct mtk_soc_data {
 	bool		required_pctl;
 	u8		offload_version;
 	u8		hash_offset;
+	u8		foe_table_shift;
 	u8		version;
 	u8		ppe_num;
 	u16		foe_entry_size;

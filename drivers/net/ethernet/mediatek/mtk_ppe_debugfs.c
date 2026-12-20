@@ -79,7 +79,7 @@ mtk_ppe_debugfs_foe_show(struct seq_file *m, void *private, bool bind)
 	struct mtk_ppe *ppe = m->private;
 	int i;
 
-	for (i = 0; i < MTK_PPE_ENTRIES; i++) {
+	for (i = 0; i < ppe->num_entries; i++) {
 		struct mtk_foe_entry *entry = mtk_foe_get_entry(ppe, i);
 		struct mtk_foe_mac_info *l2;
 		struct mtk_flow_addr_info ai = {};

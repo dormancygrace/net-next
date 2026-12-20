@@ -3,6 +3,7 @@
 
 #include <linux/debugfs.h>
 #include <linux/kernel.h>
+#include <linux/sizes.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/etherdevice.h>
@@ -142,8 +143,9 @@ static void mtk_ppe_cache_enable(struct mtk_ppe *ppe, bool enable)
 		enable * MTK_PPE_CACHE_CTL_EN);
 }
 
-static u32 mtk_ppe_hash_entry(struct mtk_eth *eth, struct mtk_foe_entry *e)
+static u32 mtk_ppe_hash_entry(struct mtk_ppe *ppe, struct mtk_foe_entry *e)
 {
+	struct mtk_eth *eth = ppe->eth;
 	u32 hv1, hv2, hv3;
 	u32 hash;
 
@@ -169,7 +171,7 @@ static u32 mtk_ppe_hash_entry(struct mtk_eth *eth, struct mtk_foe_entry *e)
 		case MTK_PPE_PKT_TYPE_IPV6_6RD:
 		default:
 			WARN_ON_ONCE(1);
-			return MTK_PPE_HASH_MASK;
+			return ppe->num_entries - 1;
 	}
 
 	hash = (hv1 & hv2) | ((~hv1) & hv3);
@@ -177,7 +179,7 @@ static u32 mtk_ppe_hash_entry(struct mtk_eth *eth, struct mtk_foe_entry *e)
 	hash ^= hv1 ^ hv2 ^ hv3;
 	hash ^= hash >> 16;
 	hash <<= (ffs(eth->soc->hash_offset) - 1);
-	hash &= MTK_PPE_ENTRIES - 1;
+	hash &= ppe->num_entries - 1;
 
 	return hash;
 }
@@ -687,7 +689,7 @@ int mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 	if (type == MTK_PPE_PKT_TYPE_BRIDGE)
 		return mtk_foe_entry_commit_l2(ppe, entry);
 
-	hash = mtk_ppe_hash_entry(ppe->eth, &entry->data);
+	hash = mtk_ppe_hash_entry(ppe, &entry->data);
 	entry->hash = 0xffff;
 	spin_lock_bh(&ppe_lock);
 	hlist_add_head(&entry->list, &ppe->foe_flow[hash / soc->hash_offset]);
@@ -879,6 +881,7 @@ struct mtk_ppe *mtk_ppe_init(struct mtk_eth *eth, void __iomem *base, int index)
 {
 	bool accounting = eth->soc->has_accounting;
 	const struct mtk_soc_data *soc = eth->soc;
+	unsigned int num_entries = SZ_1K << soc->foe_table_shift;
 	struct mtk_foe_accounting *acct;
 	struct device *dev = eth->dev;
 	struct mtk_mib_entry *mib;
@@ -886,7 +889,8 @@ struct mtk_ppe *mtk_ppe_init(struct mtk_eth *eth, void __iomem *base, int index)
 	u32 foe_flow_size;
 	void *foe;
 
-	ppe = devm_kzalloc_obj(dev, *ppe);
+	ppe = devm_kzalloc(dev, struct_size(ppe, foe_check_time, num_entries),
+			   GFP_KERNEL);
 	if (!ppe)
 		return NULL;
 
@@ -900,31 +904,32 @@ struct mtk_ppe *mtk_ppe_init(struct mtk_eth *eth, void __iomem *base, int index)
 	ppe->eth = eth;
 	ppe->dev = dev;
 	ppe->version = eth->soc->offload_version;
+	ppe->num_entries = num_entries;
 	ppe->accounting = accounting;
 
 	foe = dmam_alloc_coherent(ppe->dev,
-				  MTK_PPE_ENTRIES * soc->foe_entry_size,
+				  ppe->num_entries * soc->foe_entry_size,
 				  &ppe->foe_phys, GFP_KERNEL);
 	if (!foe)
 		goto err_free_l2_flows;
 
 	ppe->foe_table = foe;
 
-	foe_flow_size = (MTK_PPE_ENTRIES / soc->hash_offset) *
+	foe_flow_size = (ppe->num_entries / soc->hash_offset) *
 			sizeof(*ppe->foe_flow);
 	ppe->foe_flow = devm_kzalloc(dev, foe_flow_size, GFP_KERNEL);
 	if (!ppe->foe_flow)
 		goto err_free_l2_flows;
 
 	if (accounting) {
-		mib = dmam_alloc_coherent(ppe->dev, MTK_PPE_ENTRIES * sizeof(*mib),
+		mib = dmam_alloc_coherent(ppe->dev, num_entries * sizeof(*mib),
 					  &ppe->mib_phys, GFP_KERNEL);
 		if (!mib)
 			goto err_free_l2_flows;
 
 		ppe->mib_table = mib;
 
-		acct = devm_kzalloc(dev, MTK_PPE_ENTRIES * sizeof(*acct),
+		acct = devm_kzalloc(dev, ppe->num_entries * sizeof(*acct),
 				    GFP_KERNEL);
 
 		if (!acct)
@@ -960,13 +965,13 @@ static void mtk_ppe_init_foe_table(struct mtk_ppe *ppe)
 	int i, k;
 
 	memset(ppe->foe_table, 0,
-	       MTK_PPE_ENTRIES * ppe->eth->soc->foe_entry_size);
+	       ppe->num_entries * ppe->eth->soc->foe_entry_size);
 
 	if (!IS_ENABLED(CONFIG_SOC_MT7621))
 		return;
 
 	/* skip all entries that cross the 1024 byte boundary */
-	for (i = 0; i < MTK_PPE_ENTRIES; i += 128) {
+	for (i = 0; i < ppe->num_entries; i += 128) {
 		for (k = 0; k < ARRAY_SIZE(skip); k++) {
 			struct mtk_foe_entry *hwe;
 
@@ -1029,7 +1034,7 @@ void mtk_ppe_start(struct mtk_ppe *ppe)
 	      FIELD_PREP(MTK_PPE_TB_CFG_SCAN_MODE,
 			 MTK_PPE_SCAN_MODE_CHECK_AGE) |
 	      FIELD_PREP(MTK_PPE_TB_CFG_ENTRY_NUM,
-			 MTK_PPE_ENTRIES_SHIFT);
+			 ppe->eth->soc->foe_table_shift);
 	if (mtk_is_netsys_v2_or_greater(ppe->eth))
 		val |= MTK_PPE_TB_CFG_INFO_SEL;
 	if (!mtk_is_netsys_v3_or_greater(ppe->eth))
@@ -1114,7 +1119,7 @@ int mtk_ppe_stop(struct mtk_ppe *ppe)
 	if (!ppe)
 		return 0;
 
-	for (i = 0; i < MTK_PPE_ENTRIES; i++) {
+	for (i = 0; i < ppe->num_entries; i++) {
 		struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, i);
 
 		hwe->ib1 = FIELD_PREP(MTK_FOE_IB1_STATE,

@@ -8,9 +8,6 @@
 #include <linux/bitfield.h>
 #include <linux/rhashtable.h>
 
-#define MTK_PPE_ENTRIES_SHIFT		4
-#define MTK_PPE_ENTRIES			(1024 << MTK_PPE_ENTRIES_SHIFT)
-#define MTK_PPE_HASH_MASK		(MTK_PPE_ENTRIES - 1)
 #define MTK_PPE_WAIT_TIMEOUT_US		1000000
 
 #define MTK_FOE_IB1_UNBIND_TIMESTAMP	GENMASK(7, 0)
@@ -335,12 +332,13 @@ struct mtk_ppe {
 	struct mtk_mib_entry *mib_table;
 	dma_addr_t mib_phys;
 
-	u16 foe_check_time[MTK_PPE_ENTRIES];
+	unsigned int num_entries;
 	struct hlist_head *foe_flow;
 
 	struct rhashtable l2_flows;
 
 	void *acct_table;
+	u16 foe_check_time[];
 };
 
 struct mtk_ppe *mtk_ppe_init(struct mtk_eth *eth, void __iomem *base, int index);
@@ -361,7 +359,7 @@ mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
 	if (!ppe)
 		return;
 
-	if (hash > MTK_PPE_HASH_MASK)
+	if (hash >= ppe->num_entries)
 		return;
 
 	now = (u16)jiffies;

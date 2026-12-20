@@ -244,6 +244,9 @@ int mtk_foe_entry_prepare(struct mtk_eth *eth, struct mtk_foe_entry *entry,
 		      FIELD_PREP(MTK_FOE_IB2_PORT_AG, 0x1f);
 	}
 
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
+		val = MTK_FOE_IB2_PORT_MG | MTK_FOE_IB2_PORT_AG;
+
 	if (is_multicast_ether_addr(dest_mac))
 		val |= mtk_get_ib2_multicast_mask(eth);
 
@@ -374,6 +377,14 @@ int mtk_foe_entry_set_dsa(struct mtk_eth *eth, struct mtk_foe_entry *entry,
 			  int port)
 {
 	struct mtk_foe_mac_info *l2 = mtk_foe_entry_l2(eth, entry);
+
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+		u32 *ib2 = mtk_foe_entry_ib2(eth, entry);
+
+		*ib2 &= ~MT7620_FOE_IB2_FORCE_PORT;
+		*ib2 |= FIELD_PREP(MT7620_FOE_IB2_FORCE_PORT, port);
+		return 0;
+	}
 
 	l2->etype = BIT(port);
 

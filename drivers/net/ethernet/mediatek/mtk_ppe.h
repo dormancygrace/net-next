@@ -48,6 +48,9 @@ enum {
 	MTK_PPE_PKT_TYPE_IPV6_6RD = 7,
 };
 
+/* HNAT v2 on MT7620 selects a switch port through the force-port map. */
+#define MT7620_FOE_IB2_FORCE_PORT	GENMASK(3, 0)
+
 #define MTK_FOE_IB2_QID			GENMASK(3, 0)
 #define MTK_FOE_IB2_PSE_QOS		BIT(4)
 #define MTK_FOE_IB2_DEST_PORT		GENMASK(7, 5)

@@ -176,7 +176,7 @@ mtk_flow_mangle_ipv4(const struct flow_action_entry *act,
 }
 
 static int
-mtk_flow_get_dsa_port(struct net_device **dev)
+mtk_flow_get_dsa_port(struct net_device **dev, enum dsa_tag_protocol proto)
 {
 #if IS_ENABLED(CONFIG_NET_DSA)
 	struct dsa_port *dp;
@@ -185,7 +185,7 @@ mtk_flow_get_dsa_port(struct net_device **dev)
 	if (IS_ERR(dp))
 		return -ENODEV;
 
-	if (dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_MTK)
+	if (dp->cpu_dp->tag_ops->proto != proto)
 		return -ENODEV;
 
 	*dev = dsa_port_to_conduit(dp);
@@ -203,6 +203,17 @@ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
 {
 	struct mtk_wdma_info info = {};
 	int pse_port, dsa_port, queue;
+
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+		if (!dev || READ_ONCE(dev->mtu) > ETH_DATA_LEN)
+			return -EOPNOTSUPP;
+
+		dsa_port = mtk_flow_get_dsa_port(&dev, DSA_TAG_PROTO_MTK_OOB);
+		if (dsa_port < 0 || dsa_port > 4 || dev != eth->netdev[0])
+			return -EOPNOTSUPP;
+
+		return mtk_foe_entry_set_dsa(eth, foe, dsa_port);
+	}
 
 	if (mtk_flow_get_wdma_info(dev, dest_mac, &info) == 0) {
 		mtk_foe_entry_set_wdma(eth, foe, info.wdma_idx, info.queue,
@@ -228,7 +239,7 @@ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
 		goto out;
 	}
 
-	dsa_port = mtk_flow_get_dsa_port(&dev);
+	dsa_port = mtk_flow_get_dsa_port(&dev, DSA_TAG_PROTO_MTK);
 
 	if (dev == eth->netdev[0])
 		pse_port = PSE_GDM1_PORT;

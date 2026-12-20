@@ -967,6 +967,23 @@ static void mtk_ppe_init_foe_table(struct mtk_ppe *ppe)
 	memset(ppe->foe_table, 0,
 	       ppe->num_entries * ppe->eth->soc->foe_entry_size);
 
+	/* An MT7620 FOE entry must fit entirely inside one 1 KiB block. */
+	if (MTK_HAS_CAPS(ppe->eth->soc->caps, MTK_SOC_MT7620)) {
+		unsigned int size = ppe->eth->soc->foe_entry_size;
+
+		for (i = 0; i < ppe->num_entries; i++) {
+			dma_addr_t addr = ppe->foe_phys + i * size;
+			struct mtk_foe_entry *hwe;
+
+			if ((addr & (SZ_1K - 1)) + size <= SZ_1K)
+				continue;
+
+			hwe = mtk_foe_get_entry(ppe, i);
+			hwe->ib1 = MTK_FOE_IB1_STATIC;
+		}
+		return;
+	}
+
 	if (!IS_ENABLED(CONFIG_SOC_MT7621))
 		return;
 

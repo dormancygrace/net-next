@@ -5851,6 +5851,10 @@ static int mtk_probe(struct platform_device *pdev)
 			err = -EINVAL;
 			goto err_unreg_netdev;
 		}
+		if (eth->rst_ppe) {
+			eth->netdev[0]->hw_features |= NETIF_F_HW_TC;
+			eth->netdev[0]->features |= NETIF_F_HW_TC;
+		}
 		if (IS_ENABLED(CONFIG_NET_DSA_TAG_MTK_OOB)) {
 			err = mtk_dsa_metadata_init(eth);
 			if (err)

@@ -710,6 +710,20 @@ int mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
 	hash = mtk_ppe_hash_entry(ppe, &entry->data);
 	entry->hash = 0xffff;
 	spin_lock_bh(&ppe_lock);
+	if (MTK_HAS_CAPS(soc->caps, MTK_SOC_MT7620)) {
+		struct mtk_flow_entry *other;
+
+		/* The hardware key does not include the ingress port. */
+		hlist_for_each_entry(other,
+				     &ppe->foe_flow[hash / soc->hash_offset],
+				     list) {
+			if (mtk_flow_entry_match(ppe->eth, other,
+						 &entry->data)) {
+				spin_unlock_bh(&ppe_lock);
+				return -EEXIST;
+			}
+		}
+	}
 	hlist_add_head(&entry->list, &ppe->foe_flow[hash / soc->hash_offset]);
 	spin_unlock_bh(&ppe_lock);
 

@@ -196,6 +196,22 @@ mtk_flow_get_dsa_port(struct net_device **dev, enum dsa_tag_protocol proto)
 #endif
 }
 
+/* GDM2 can only return standard-sized frames to embedded switch ports. */
+static int mt7620_flow_port(struct mtk_eth *eth, struct net_device *dev)
+{
+	int port;
+
+	if (!dev || !netif_running(dev) || netif_is_bridge_port(dev) ||
+	    READ_ONCE(dev->mtu) > ETH_DATA_LEN)
+		return -EOPNOTSUPP;
+
+	port = mtk_flow_get_dsa_port(&dev, DSA_TAG_PROTO_MTK_OOB);
+	if (port < 0 || port > 4 || dev != eth->netdev[0])
+		return -EOPNOTSUPP;
+
+	return port;
+}
+
 static int
 mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
 			   struct net_device *dev, const u8 *dest_mac,
@@ -205,12 +221,9 @@ mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
 	int pse_port, dsa_port, queue;
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
-		if (!dev || READ_ONCE(dev->mtu) > ETH_DATA_LEN)
-			return -EOPNOTSUPP;
-
-		dsa_port = mtk_flow_get_dsa_port(&dev, DSA_TAG_PROTO_MTK_OOB);
-		if (dsa_port < 0 || dsa_port > 4 || dev != eth->netdev[0])
-			return -EOPNOTSUPP;
+		dsa_port = mt7620_flow_port(eth, dev);
+		if (dsa_port < 0)
+			return dsa_port;
 
 		return mtk_foe_entry_set_dsa(eth, foe, dsa_port);
 	}
@@ -293,6 +306,7 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 	struct mtk_flow_data data = {};
 	struct mtk_foe_entry foe;
 	struct mtk_flow_entry *entry;
+	bool mt7620 = MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620);
 	int offload_type = 0;
 	int wed_index = -1;
 	u16 addr_type = 0;
@@ -307,6 +321,17 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 		struct flow_match_meta match;
 
 		flow_rule_match_meta(rule, &match);
+		if (mt7620) {
+			int port;
+
+			rcu_read_lock();
+			idev = dev_get_by_index_rcu(dev_net(eth->netdev[0]),
+						    match.key->ingress_ifindex);
+			port = mt7620_flow_port(eth, idev);
+			rcu_read_unlock();
+			if (port < 0)
+				return port;
+		}
 		if (mtk_is_netsys_v2_or_greater(eth)) {
 			idev = __dev_get_by_index(&init_net, match.key->ingress_ifindex);
 			if (mtk_flow_is_valid_idev(eth, idev)) {
@@ -343,6 +368,18 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 	} else {
 		return -EOPNOTSUPP;
 	}
+
+	if (mt7620 &&
+	    (!addr_type || l4proto != IPPROTO_TCP ||
+	     (rule->match.dissector->used_keys &
+	      ~(BIT_ULL(FLOW_DISSECTOR_KEY_META) |
+		BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
+		BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
+		BIT_ULL(FLOW_DISSECTOR_KEY_TCP) |
+		BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) |
+		BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
+		BIT_ULL(FLOW_DISSECTOR_KEY_IPV6_ADDRS)))))
+		return -EOPNOTSUPP;
 
 	switch (addr_type) {
 	case 0:
@@ -392,6 +429,8 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 		case FLOW_ACTION_CSUM:
 			break;
 		case FLOW_ACTION_VLAN_PUSH:
+			if (mt7620)
+				return -EOPNOTSUPP;
 			if (data.vlan.num + data.pppoe.num == 2 ||
 			    act->vlan.proto != htons(ETH_P_8021Q))
 				return -EOPNOTSUPP;
@@ -401,8 +440,12 @@ mtk_flow_offload_replace(struct mtk_eth *eth, struct flow_cls_offload *f,
 			data.vlan.num++;
 			break;
 		case FLOW_ACTION_VLAN_POP:
+			if (mt7620)
+				return -EOPNOTSUPP;
 			break;
 		case FLOW_ACTION_PPPOE_PUSH:
+			if (mt7620)
+				return -EOPNOTSUPP;
 			if (data.pppoe.num == 1 ||
 			    data.vlan.num == 2)
 				return -EOPNOTSUPP;
@@ -648,7 +691,11 @@ mtk_eth_setup_tc_block(struct net_device *dev, struct flow_block_offload *f)
 	struct flow_block_cb *block_cb;
 	flow_setup_cb_t *cb;
 
-	if (!eth->soc->offload_version)
+	if (!eth->ppe[mac->ppe_idx])
+		return -EOPNOTSUPP;
+
+	if (eth->rst_ppe && f->command == FLOW_BLOCK_BIND &&
+	    (!READ_ONCE(eth->ppe[0]->running) || f->net != dev_net(dev)))
 		return -EOPNOTSUPP;
 
 	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
@@ -690,6 +737,11 @@ mtk_eth_setup_tc_block(struct net_device *dev, struct flow_block_offload *f)
 int mtk_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
 		     void *type_data)
 {
+	struct mtk_mac *mac = netdev_priv(dev);
+
+	if (mac->hw->rst_ppe && type != TC_SETUP_FT)
+		return -EOPNOTSUPP;
+
 	switch (type) {
 	case TC_SETUP_BLOCK:
 	case TC_SETUP_FT:

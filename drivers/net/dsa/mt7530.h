@@ -13,6 +13,14 @@
 #define MT7530_NUM_PHYS			5
 #define MT7530_NUM_FDB_RECORDS		2048
 #define MT7530_ALL_MEMBERS		0xff
+#define MT7620_PFC			0x0004
+#define  MT7620_PFC_PPE_PORT		GENMASK(2, 0)
+#define  MT7620_PFC_PPE_EN		BIT(3)
+#define MT7620_TPF(p)			(0x2030 + (p) * 0x100)
+#define  MT7620_TPF_IPV4_MYUC		BIT(0)
+#define  MT7620_TPF_IPV6_MYUC		BIT(8)
+#define MT7620_GPC2			0x701c
+#define  MT7620_PPE_IPG			GENMASK(31, 24)
 #define MT7620_PPE_PORT			7
 
 #define MTK_HDR_LEN	4
@@ -961,6 +969,10 @@ struct mt753x_info {
  * @mib_ports:		MT7620 user ports with active counters
  * @mib_port_intervals:	MT7620 CPU polls since the last full-port sample
  * @sysc:		System controller containing the integrated switch mode
+ * @ppe_users:		Flowtable bind count per embedded PHY port
+ * @ppe_ports:		Ports steering local traffic to the PPE
+ * @ppe_block:		Single flow block shared by the enabled ports
+ * @ppe_conduit_up:	Whether the conduit is operational
  */
 struct mt7530_priv {
 	struct device		*dev;
@@ -986,6 +998,10 @@ struct mt7530_priv {
 	struct irq_domain *irq_domain;
 	int (*create_sgmii)(struct mt7530_priv *priv);
 	u8 active_cpu_ports;
+	struct flow_block *ppe_block;
+	unsigned int ppe_users[MT7530_NUM_PHYS];
+	u8 ppe_ports;
+	bool ppe_conduit_up;
 	struct mdio_device *mdiodev;
 	spinlock_t stats_lock; /* protects cached stats counters */
 	struct delayed_work stats_work;

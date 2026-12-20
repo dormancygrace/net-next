@@ -1723,6 +1723,9 @@ static int dsa_user_setup_ft_block(struct dsa_switch *ds, int port,
 {
 	struct net_device *conduit = dsa_port_to_conduit(dsa_to_port(ds, port));
 
+	if (ds->ops->port_setup_ft)
+		return ds->ops->port_setup_ft(ds, port, type_data);
+
 	if (!conduit->netdev_ops->ndo_setup_tc)
 		return -EOPNOTSUPP;
 

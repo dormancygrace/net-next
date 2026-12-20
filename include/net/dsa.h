@@ -109,6 +109,7 @@ enum dsa_tag_protocol {
 	DSA_TAG_PROTO_MTK_OOB		= DSA_TAG_PROTO_MTK_OOB_VALUE,
 };
 
+struct flow_block_offload;
 struct dsa_switch;
 
 struct dsa_device_ops {
@@ -1144,6 +1145,9 @@ struct dsa_switch_ops {
 				    const struct flow_action_police *policer,
 				    struct netlink_ext_ack *extack);
 	void	(*port_policer_del)(struct dsa_switch *ds, int port);
+	/* Switch-specific flowtable ingress steering. */
+	int	(*port_setup_ft)(struct dsa_switch *ds, int port,
+				 struct flow_block_offload *f);
 	int	(*port_setup_tc)(struct dsa_switch *ds, int port,
 				 enum tc_setup_type type, void *type_data);
 

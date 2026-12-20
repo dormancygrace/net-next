@@ -893,6 +893,19 @@ shared, which means that user port A may accept a packet with a MAC DA it
 shouldn't have, only because that MAC address was in the RX filtering list of
 user port B. These packets will still be dropped in software, however.
 
+Flowtable offload
+-----------------
+
+By default, DSA forwards a user port's ``TC_SETUP_FT`` request to
+the conduit. A switch that must also steer packets to a flow engine
+can implement ``port_setup_ft``. The callback replaces the default
+handling for both bind and unbind. It must forward the request to
+the conduit itself if the conduit manages the flow block.
+
+Registering a block on multiple ports does not make the ingress port
+part of the hardware lookup key. The driver must account for the
+ingress device specified by each flow rule.
+
 Bridge layer
 ------------
 

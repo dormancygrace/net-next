@@ -1630,6 +1630,77 @@ mt753x_cpu_port_enable(struct dsa_switch *ds, int port)
 			   PCR_PORT_VLAN_MASK, MT7530_PORT_FALLBACK_MODE);
 }
 
+static void mt7620_ppe_steer(struct mt7530_priv *priv)
+{
+	int port;
+
+	/* Stop ingress before changing the set of eligible user ports. */
+	regmap_clear_bits(priv->regmap, MT7620_PFC, MT7620_PFC_PPE_EN);
+	for (port = 0; port < ARRAY_SIZE(priv->ppe_users); port++) {
+		u32 mask = MT7620_TPF_IPV4_MYUC | MT7620_TPF_IPV6_MYUC;
+		bool enable = (priv->ppe_ports & BIT(port)) &&
+			      priv->ports[port].enable;
+
+		regmap_update_bits(priv->regmap, MT7620_TPF(port),
+				   mask, enable ? mask : 0);
+	}
+	if (priv->ppe_ports && priv->ppe_conduit_up)
+		regmap_update_bits(priv->regmap, MT7620_PFC,
+				   MT7620_PFC_PPE_PORT | MT7620_PFC_PPE_EN,
+				   MT7620_PPE_PORT | MT7620_PFC_PPE_EN);
+}
+
+static int mt753x_port_setup_ft(struct dsa_switch *ds, int port,
+				struct flow_block_offload *f)
+{
+	struct net_device *dev = dsa_port_to_conduit(dsa_to_port(ds, port));
+	struct mt7530_priv *priv = ds->priv;
+	struct net_device *user;
+	int err;
+
+	if (!dev->netdev_ops->ndo_setup_tc)
+		return -EOPNOTSUPP;
+
+	if (priv->id != ID_MT7620)
+		return dev->netdev_ops->ndo_setup_tc(dev, TC_SETUP_FT, f);
+
+	if (port >= ARRAY_SIZE(priv->ppe_users))
+		return -EOPNOTSUPP;
+
+	user = dsa_to_port(ds, port)->user;
+	mutex_lock(&priv->reg_mutex);
+	if (priv->ppe_block && priv->ppe_block != f->block) {
+		err = -EBUSY;
+		goto out;
+	}
+	if (f->command == FLOW_BLOCK_BIND &&
+	    (user->mtu > ETH_DATA_LEN || netif_is_bridge_port(user))) {
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+	if (f->command == FLOW_BLOCK_UNBIND && !priv->ppe_users[port]) {
+		err = -ENOENT;
+		goto out;
+	}
+
+	err = dev->netdev_ops->ndo_setup_tc(dev, TC_SETUP_FT, f);
+	if (err)
+		goto out;
+	if (f->command == FLOW_BLOCK_BIND) {
+		priv->ppe_block = f->block;
+		priv->ppe_users[port]++;
+		WRITE_ONCE(priv->ppe_ports, priv->ppe_ports | BIT(port));
+	} else if (!--priv->ppe_users[port]) {
+		WRITE_ONCE(priv->ppe_ports, priv->ppe_ports & ~BIT(port));
+		if (!priv->ppe_ports)
+			priv->ppe_block = NULL;
+	}
+	mt7620_ppe_steer(priv);
+out:
+	mutex_unlock(&priv->reg_mutex);
+	return err;
+}
+
 static int
 mt7530_port_enable(struct dsa_switch *ds, int port,
 		   struct phy_device *phy)
@@ -1649,6 +1720,8 @@ mt7530_port_enable(struct dsa_switch *ds, int port,
 		priv->ports[port].pm |= PCR_MATRIX(BIT(cpu_dp->index));
 	}
 	priv->ports[port].enable = true;
+	if (priv->id == ID_MT7620 && priv->ppe_ports)
+		mt7620_ppe_steer(priv);
 	regmap_update_bits(priv->regmap, MT7530_PCR_P(port), PCR_MATRIX_MASK,
 			   priv->ports[port].pm);
 
@@ -1676,6 +1749,8 @@ mt7530_port_disable(struct dsa_switch *ds, int port)
 	 * enablement for the port.
 	 */
 	priv->ports[port].enable = false;
+	if (priv->id == ID_MT7620 && priv->ppe_ports)
+		mt7620_ppe_steer(priv);
 	regmap_update_bits(priv->regmap, MT7530_PCR_P(port), PCR_MATRIX_MASK,
 			   PCR_MATRIX_CLR);
 
@@ -1698,6 +1773,10 @@ mt7530_port_change_mtu(struct dsa_switch *ds, int port, int new_mtu)
 	u32 reg = priv->info->gmaccr;
 	int length;
 	u32 val;
+
+	if (priv->id == ID_MT7620 && new_mtu > ETH_DATA_LEN &&
+	    (READ_ONCE(priv->ppe_ports) & BIT(port)))
+		return -EBUSY;
 
 	/* When a new MTU is set, DSA always set the CPU port's MTU to the
 	 * largest MTU of the user ports. Because the switch only has a global
@@ -1922,6 +2001,13 @@ mt7530_port_bridge_join(struct dsa_switch *ds, int port,
 	}
 
 	mutex_lock(&priv->reg_mutex);
+
+	if (priv->id == ID_MT7620 && (priv->ppe_ports & BIT(port))) {
+		mutex_unlock(&priv->reg_mutex);
+		NL_SET_ERR_MSG_MOD(extack,
+				   "Remove port from hardware flowtable first");
+		return -EBUSY;
+	}
 
 	priv->ports[port].isolated = br_port_flag_is_set(brport, BR_ISOLATED);
 	if (priv->id == ID_MT7620)
@@ -3851,6 +3937,18 @@ static int mt7620_setup(struct dsa_switch *ds)
 	if (ret)
 		return ret;
 
+	regmap_clear_bits(priv->regmap, MT7620_PFC, MT7620_PFC_PPE_EN);
+	regmap_write(priv->regmap, MT753X_PMCR_P(MT7620_PPE_PORT),
+		     PMCR_IFG_XMIT(1) | PMCR_MAC_MODE | MT7530_FORCE_MODE |
+		     PMCR_MAC_TX_EN | PMCR_MAC_RX_EN | PMCR_BACKOFF_EN |
+		     PMCR_BACKPR_EN | PMCR_FORCE_RX_FC_EN |
+		     PMCR_FORCE_TX_FC_EN | PMCR_FORCE_SPEED_1000 |
+		     PMCR_FORCE_FDX | PMCR_FORCE_LNK);
+	regmap_set_bits(priv->regmap, MT7530_PSC_P(MT7620_PPE_PORT), SA_DIS);
+	/* Port 7 needs a 96 ns gap between consecutive PPE returns. */
+	regmap_update_bits(priv->regmap, MT7620_GPC2, MT7620_PPE_IPG,
+			   FIELD_PREP(MT7620_PPE_IPG, 10));
+
 	regmap_write(priv->regmap, MT7620_IMR, ~0);
 	regmap_write(priv->regmap, MT7620_ISR, GENMASK(6, 0));
 	regmap_clear_bits(priv->regmap, MT7620_CKGCR,
@@ -4047,6 +4145,14 @@ mt753x_conduit_state_change(struct dsa_switch *ds,
 	int val = 0;
 	u8 mask;
 
+	if (priv->id == ID_MT7620) {
+		mutex_lock(&priv->reg_mutex);
+		priv->ppe_conduit_up = operational;
+		mt7620_ppe_steer(priv);
+		mutex_unlock(&priv->reg_mutex);
+		return;
+	}
+
 	/* Set the CPU port to trap frames to for MT7530. Trapped frames will be
 	 * forwarded to the numerically smallest CPU port whose conduit
 	 * interface is up. On EN7581, trapped BPDUs do not reach the CPU port
@@ -4196,6 +4302,7 @@ static const struct dsa_switch_ops mt7530_switch_ops = {
 	.support_eee		= mt753x_support_eee,
 	.set_mac_eee		= mt753x_set_mac_eee,
 	.conduit_state_change	= mt753x_conduit_state_change,
+	.port_setup_ft		= mt753x_port_setup_ft,
 	.port_setup_tc		= mt753x_setup_tc,
 	.port_hsr_join		= dsa_port_simple_hsr_join,
 	.port_hsr_leave		= dsa_port_simple_hsr_leave,

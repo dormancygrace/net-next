@@ -503,6 +503,10 @@ mtk_flow_entry_match(struct mtk_eth *eth, struct mtk_flow_entry *entry,
 		return false;
 
 	type = mtk_get_ib1_pkt_type(eth, entry->data.ib1);
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620) &&
+	    type != mtk_get_ib1_pkt_type(eth, data->ib1))
+		return false;
+
 	if (type > MTK_PPE_PKT_TYPE_IPV4_DSLITE)
 		len = offsetof(struct mtk_foe_entry, ipv6._rsv);
 	else
@@ -764,8 +768,18 @@ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
 
 	spin_lock_bh(&ppe_lock);
 
-	if (FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1) == MTK_FOE_STATE_BIND)
+	if (MTK_HAS_CAPS(soc->caps, MTK_SOC_MT7620)) {
+		u32 ib1 = READ_ONCE(hwe->ib1);
+
+		if ((ib1 & MTK_FOE_IB1_STATIC) ||
+		    FIELD_GET(MTK_FOE_IB1_STATE, ib1) != MTK_FOE_STATE_UNBIND)
+			goto out;
+		/* Read the tuple after observing the unbound state. */
+		dma_rmb();
+	} else if (FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1) ==
+		   MTK_FOE_STATE_BIND) {
 		goto out;
+	}
 
 	hlist_for_each_entry_safe(entry, n, head, list) {
 		if (entry->type == MTK_FLOW_TYPE_L2_SUBFLOW) {
@@ -788,7 +802,7 @@ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
 		found = true;
 	}
 
-	if (found)
+	if (found || MTK_HAS_CAPS(soc->caps, MTK_SOC_MT7620))
 		goto out;
 
 	eh = eth_hdr(skb);

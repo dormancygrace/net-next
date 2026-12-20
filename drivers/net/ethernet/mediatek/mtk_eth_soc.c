@@ -2524,9 +2524,9 @@ static int mtk_poll_rx(struct napi_struct *napi, int budget,
 		bytes += skb->len;
 
 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
-			/* RXD4 has no usable flow hash with PPE disabled. */
-			reason = 0;
-			hash = 0;
+			/* MT7620 reports a table slot, not a packet hash. */
+			reason = FIELD_GET(MTK_RXD4_PPE_CPU_REASON, trxd.rxd4);
+			hash = FIELD_GET(MTK_RXD4_FOE_ENTRY, trxd.rxd4);
 			rxdcsum = &trxd.rxd4;
 		} else if (mtk_is_netsys_v3_or_greater(eth)) {
 			reason = FIELD_GET(MTK_RXD5_PPE_CPU_REASON, trxd.rxd5);

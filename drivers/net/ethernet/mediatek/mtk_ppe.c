@@ -244,8 +244,10 @@ int mtk_foe_entry_prepare(struct mtk_eth *eth, struct mtk_foe_entry *entry,
 		      FIELD_PREP(MTK_FOE_IB2_PORT_AG, 0x1f);
 	}
 
-	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620))
+	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+		entry->ib1 |= MT7620_FOE_IB1_KEEP_DSCP;
 		val = MTK_FOE_IB2_PORT_MG | MTK_FOE_IB2_PORT_AG;
+	}
 
 	if (is_multicast_ether_addr(dest_mac))
 		val |= mtk_get_ib2_multicast_mask(eth);

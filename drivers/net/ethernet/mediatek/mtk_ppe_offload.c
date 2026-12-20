@@ -688,9 +688,23 @@ int mtk_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
 	}
 }
 
+static void mtk_eth_offload_destroy(void *data)
+{
+	rhashtable_destroy(data);
+}
+
 int mtk_eth_offload_init(struct mtk_eth *eth, u8 id)
 {
-	if (!eth->ppe[id] || !eth->ppe[id]->foe_table)
+	int err;
+
+	/* The flow cookie table is shared by all PPEs on this device. */
+	if (id || !eth->ppe[id] || !eth->ppe[id]->foe_table)
 		return 0;
-	return rhashtable_init(&eth->flow_table, &mtk_flow_ht_params);
+
+	err = rhashtable_init(&eth->flow_table, &mtk_flow_ht_params);
+	if (err)
+		return err;
+
+	return devm_add_action_or_reset(eth->dev, mtk_eth_offload_destroy,
+					&eth->flow_table);
 }

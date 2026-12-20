@@ -4,6 +4,12 @@
 #ifndef __MTK_PPE_REGS_H
 #define __MTK_PPE_REGS_H
 
+#define MT7620_PPE_GDM2_FWD_CFG			0x100
+#define MT7620_PPE_GDM2_DEST_PORTS		0x7777
+#define MT7620_PPE_IP_PROTO(_n)			(0x20c + (_n) * 4)
+#define MT7620_PPE_FORCE_PORT_MAP(_n)		(0x248 + (_n) * 4)
+#define MT7620_PPE_VLAN_MTU2			0x314
+
 #define MTK_PPE_GLO_CFG				0x200
 #define MTK_PPE_GLO_CFG_EN			BIT(0)
 #define MTK_PPE_GLO_CFG_TSID_EN			BIT(1)

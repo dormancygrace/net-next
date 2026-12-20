@@ -129,6 +129,7 @@ static const struct mtk_reg_map mt7620_reg_map = {
 		.int_grp	= 0x0a50,
 	},
 	.gdm1_cnt		= 0x1300,
+	.ppe_base		= 0x0c00,
 };
 
 #define MT7620_CDMA_CSG_CFG	0x0400
@@ -3744,6 +3745,14 @@ static int mtk_start_dma(struct mtk_eth *eth)
 			MTK_RX_BT_32DWORDS | MTK_MULTI_EN,
 			reg_map->pdma.glo_cfg);
 	} else if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7620)) {
+		if (eth->rst_ppe) {
+			err = mt7620_ppe_start(eth->ppe[0]);
+			if (err) {
+				mtk_dma_free(eth);
+				return err;
+			}
+		}
+
 		/* Program the reset-sensitive registers before enabling RX. */
 		mtk_dim_rx(&eth->rx_dim.work);
 		mtk_dim_tx(&eth->tx_dim.work);
@@ -3970,8 +3979,9 @@ static int mtk_open(struct net_device *dev)
 			return err;
 		}
 
-		for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
-			mtk_ppe_start(eth->ppe[i]);
+		if (!eth->rst_ppe)
+			for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
+				mtk_ppe_start(eth->ppe[i]);
 
 		for (i = 0; i < MTK_MAX_DEVS; i++) {
 			if (!eth->netdev[i])
@@ -4113,6 +4123,9 @@ static int mtk_stop(struct net_device *dev)
 	cancel_work_sync(&eth->rx_dim.work);
 	cancel_work_sync(&eth->tx_dim.work);
 
+	if (eth->rst_ppe && mtk_ppe_stop(eth->ppe[0]))
+		netdev_warn(dev, "failed to reset PPE\n");
+
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
 		mtk_stop_dma(eth, eth->soc->reg_map->qdma.glo_cfg);
 	if (mtk_stop_dma(eth, eth->soc->reg_map->pdma.glo_cfg)) {
@@ -4121,8 +4134,9 @@ static int mtk_stop(struct net_device *dev)
 		mtk_dma_free(eth);
 	}
 
-	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
-		mtk_ppe_stop(eth->ppe[i]);
+	if (!eth->rst_ppe)
+		for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
+			mtk_ppe_stop(eth->ppe[i]);
 
 	return 0;
 }
@@ -5598,6 +5612,13 @@ static int mtk_probe(struct platform_device *pdev)
 		if (IS_ERR(eth->rst_fe))
 			return dev_err_probe(eth->dev, PTR_ERR(eth->rst_fe),
 					     "failed to get FE reset\n");
+
+		eth->rst_ppe =
+			devm_reset_control_get_optional_exclusive(eth->dev,
+								  "ppe");
+		if (IS_ERR(eth->rst_ppe))
+			return dev_err_probe(eth->dev, PTR_ERR(eth->rst_ppe),
+					     "failed to get PPE reset\n");
 	}
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_36BIT_DMA)) {
@@ -5788,7 +5809,7 @@ static int mtk_probe(struct platform_device *pdev)
 			goto err_free_dev;
 	}
 
-	if (eth->soc->offload_version) {
+	if (eth->rst_ppe || eth->soc->offload_version) {
 		u8 ppe_num = eth->soc->ppe_num;
 
 		ppe_num = min_t(u8, ARRAY_SIZE(eth->ppe), ppe_num);
@@ -6166,6 +6187,7 @@ static const struct mtk_soc_data mt7620_data = {
 	.hw_features = NETIF_F_RXCSUM,
 	.version = 1,
 	.hash_offset = 2,
+	.ppe_num = 1,
 	.foe_table_shift = 2,
 	.foe_entry_size = MTK_FOE_ENTRY_V1_SIZE,
 	.tx = {

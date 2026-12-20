@@ -1329,6 +1329,7 @@ struct mtk_eth {
 	void				*scratch_head[MTK_FQ_DMA_HEAD];
 	struct clk			*clks[MTK_CLK_MAX];
 	struct reset_control		*rst_fe;
+	struct reset_control		*rst_ppe;
 	bool				fe_reset_pending;
 	struct delayed_work		mt7620_stats_work;
 

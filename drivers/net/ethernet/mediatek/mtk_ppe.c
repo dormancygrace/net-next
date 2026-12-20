@@ -8,6 +8,7 @@
 #include <linux/iopoll.h>
 #include <linux/etherdevice.h>
 #include <linux/platform_device.h>
+#include <linux/reset.h>
 #include <linux/if_ether.h>
 #include <linux/if_vlan.h>
 
@@ -1042,6 +1043,14 @@ void mtk_ppe_update_mtu(struct mtk_ppe *ppe, int mtu)
 	 * frame limits are sufficiently high regardless of which port a flow
 	 * egresses through.
 	 */
+	if (ppe->eth->rst_ppe) {
+		if (!READ_ONCE(ppe->running))
+			return;
+
+		mtu = min(mtu, ETH_DATA_LEN);
+		ppe_w32(ppe, MT7620_PPE_VLAN_MTU2,
+			ETH_HLEN + mtu + 4 * VLAN_HLEN);
+	}
 	base = ETH_HLEN + mtu;
 
 	val = FIELD_PREP(MTK_PPE_VLAN_MTU0_NONE, base) |
@@ -1053,6 +1062,64 @@ void mtk_ppe_update_mtu(struct mtk_ppe *ppe, int mtu)
 	      FIELD_PREP(MTK_PPE_VLAN_MTU1_3TAG,
 			 base + 3 * VLAN_HLEN);
 	ppe_w32(ppe, MTK_PPE_VLAN_MTU1, val);
+}
+
+int mt7620_ppe_start(struct mtk_ppe *ppe)
+{
+	struct reset_control *rst = ppe->eth->rst_ppe;
+	int err, i;
+	u32 cfg;
+
+	err = reset_control_assert(rst);
+	if (err)
+		return err;
+	usleep_range(60, 120);
+	err = reset_control_deassert(rst);
+	if (err)
+		return err;
+	usleep_range(1000, 1200);
+	err = mtk_ppe_wait_busy(ppe);
+	if (err) {
+		reset_control_assert(rst);
+		return err;
+	}
+
+	mtk_ppe_init_foe_table(ppe);
+	dma_wmb();
+	ppe_w32(ppe, MTK_PPE_TB_BASE, lower_32_bits(ppe->foe_phys));
+	cfg = MTK_PPE_TB_CFG_ENTRY_80B |
+	      FIELD_PREP(MTK_PPE_TB_CFG_ENTRY_NUM,
+			 ppe->eth->soc->foe_table_shift) |
+	      FIELD_PREP(MTK_PPE_TB_CFG_SEARCH_MISS,
+			 MTK_PPE_SEARCH_MISS_ACTION_FORWARD_BUILD) |
+	      FIELD_PREP(MTK_PPE_TB_CFG_HASH_MODE, 1);
+	ppe_w32(ppe, MTK_PPE_TB_CFG, cfg);
+	ppe_w32(ppe, MTK_PPE_HASH_SEED, 0x12345678);
+	ppe_w32(ppe, MTK_PPE_IP_PROTO_CHK, U32_MAX);
+	for (i = 0; i < 4; i++)
+		ppe_w32(ppe, MT7620_PPE_IP_PROTO(i), 0);
+
+	/* Each half-word is the switch port bitmap for one force-port ID. */
+	for (i = 0; i < 4; i++)
+		ppe_w32(ppe, MT7620_PPE_FORCE_PORT_MAP(i),
+			BIT(2 * i) | BIT(2 * i + 17));
+
+	ppe_w32(ppe, MTK_PPE_BIND_LIMIT0,
+		FIELD_PREP(MTK_PPE_BIND_LIMIT0_QUARTER, 100) |
+		FIELD_PREP(MTK_PPE_BIND_LIMIT0_HALF, 50));
+	ppe_w32(ppe, MTK_PPE_BIND_LIMIT1, 25);
+	ppe_w32(ppe, MTK_PPE_BIND_RATE, 30);
+	ppe_w32(ppe, MTK_PPE_KEEPALIVE, 0);
+
+	/* Deliver lookup misses and TTL exceptions to the CPU. */
+	ppe_clear(ppe, MT7620_PPE_GDM2_FWD_CFG, MT7620_PPE_GDM2_DEST_PORTS);
+	ppe_clear(ppe, MTK_PPE_GLO_CFG, MTK_PPE_GLO_CFG_TTL0_DROP);
+	mtk_ppe_cache_enable(ppe, true);
+	ppe_w32(ppe, MTK_PPE_FLOW_CFG, MTK_PPE_FLOW_CFG_IP4_NAPT |
+		MTK_PPE_FLOW_CFG_IP6_5T_ROUTE);
+	WRITE_ONCE(ppe->running, true);
+
+	return 0;
 }
 
 void mtk_ppe_start(struct mtk_ppe *ppe)
@@ -1162,6 +1229,19 @@ int mtk_ppe_stop(struct mtk_ppe *ppe)
 
 	if (!ppe)
 		return 0;
+
+	if (ppe->eth->rst_ppe) {
+		if (!READ_ONCE(ppe->running))
+			return 0;
+
+		WRITE_ONCE(ppe->running, false);
+		ppe_w32(ppe, MTK_PPE_FLOW_CFG, 0);
+		if (!mtk_ppe_wait_busy(ppe)) {
+			mtk_ppe_cache_enable(ppe, false);
+			ppe_w32(ppe, MTK_PPE_TB_BASE, 0);
+		}
+		return reset_control_assert(ppe->eth->rst_ppe);
+	}
 
 	for (i = 0; i < ppe->num_entries; i++) {
 		struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, i);

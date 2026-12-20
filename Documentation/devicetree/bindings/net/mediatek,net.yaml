@@ -64,10 +64,7 @@ properties:
 
   reset-names:
     minItems: 1
-    items:
-      - const: fe
-      - const: gmac
-      - const: ppe
+    maxItems: 3
 
   sram:
     maxItems: 1
@@ -152,9 +149,15 @@ allOf:
           items:
             - const: fe
         resets:
-          maxItems: 1
+          minItems: 1
+          items:
+            - description: Frame engine reset
+            - description: Packet processing engine reset
         reset-names:
-          maxItems: 1
+          minItems: 1
+          items:
+            - const: fe
+            - const: ppe
         interrupts:
           maxItems: 1
         interrupt-names:
@@ -189,10 +192,30 @@ allOf:
             - fixed-link
         mac@1: false
         mac@2: false
+      if:
+        properties:
+          resets:
+            minItems: 2
+      then:
+        properties:
+          reset-names:
+            minItems: 2
+      else:
+        properties:
+          reset-names:
+            maxItems: 1
       required:
         - resets
         - reset-names
         - mac@0
+    else:
+      properties:
+        reset-names:
+          minItems: 1
+          items:
+            - const: fe
+            - const: gmac
+            - const: ppe
 
   - if:
       properties:

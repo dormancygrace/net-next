@@ -363,7 +363,7 @@ int dsa_user_host_uc_install(struct net_device *dev, const u8 *addr)
 	struct dsa_switch *ds = dp->ds;
 	int err;
 
-	if (dsa_switch_supports_uc_filtering(ds)) {
+	if (ds->needs_standalone_mac || dsa_switch_supports_uc_filtering(ds)) {
 		err = dsa_port_standalone_host_fdb_add(dp, addr, 0);
 		if (err)
 			goto out;
@@ -378,7 +378,7 @@ int dsa_user_host_uc_install(struct net_device *dev, const u8 *addr)
 	return 0;
 
 del_host_addr:
-	if (dsa_switch_supports_uc_filtering(ds))
+	if (ds->needs_standalone_mac || dsa_switch_supports_uc_filtering(ds))
 		dsa_port_standalone_host_fdb_del(dp, addr, 0);
 out:
 	return err;
@@ -393,7 +393,7 @@ void dsa_user_host_uc_uninstall(struct net_device *dev)
 	if (!ether_addr_equal(dev->dev_addr, conduit->dev_addr))
 		dev_uc_del(conduit, dev->dev_addr);
 
-	if (dsa_switch_supports_uc_filtering(ds))
+	if (ds->needs_standalone_mac || dsa_switch_supports_uc_filtering(ds))
 		dsa_port_standalone_host_fdb_del(dp, dev->dev_addr, 0);
 }
 

@@ -456,6 +456,11 @@ struct dsa_switch {
 	 */
 	u32			fdb_isolation:1;
 
+	/* Install the user port's primary MAC in its standalone database on
+	 * the CPU port, even when full host address filtering is unavailable.
+	 */
+	u32			needs_standalone_mac:1;
+
 	/* Drivers that have global DSCP mapping settings must set this to
 	 * true to automatically apply the settings to all ports.
 	 */

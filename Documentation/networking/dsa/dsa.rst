@@ -867,8 +867,13 @@ refcounting addresses on shared ports. Drivers may piggyback on DSA's numbering
 scheme (the ID is readable through ``db->bridge.num`` and ``db->lag.id``) or may
 implement their own.
 
-Only the drivers which declare support for FDB isolation are notified of FDB
-entries on the CPU port belonging to ``DSA_DB_PORT`` databases.
+Drivers which declare support for FDB isolation can receive host address
+filtering notifications for ``DSA_DB_PORT`` databases on the CPU port.
+A switch that needs only the primary MAC address of each open user port
+may set ``ds->needs_standalone_mac`` instead. DSA then installs that
+address with VID 0 on open or address change and removes it on close or
+replacement. The driver must distinguish these entries from bridge FDB
+entries. This does not enable unicast list or multicast list filtering.
 For compatibility/legacy reasons, ``DSA_DB_BRIDGE`` addresses are notified to
 drivers even if they do not support FDB isolation. However, ``db->bridge.num``
 and ``db->lag.id`` are always set to 0 in that case (to denote the lack of

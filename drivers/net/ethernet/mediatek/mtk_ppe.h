@@ -326,7 +326,7 @@ struct mtk_ppe {
 	struct device *dev;
 	void __iomem *base;
 	int version;
-	char dirname[5];
+	struct dentry *debugfs_dir;
 	bool accounting;
 
 	void *foe_table;

@@ -5478,6 +5478,7 @@ static void mtk_remove(struct platform_device *pdev)
 	mtk_free_dev(eth);
 	mtk_sgmii_destroy(eth);
 	free_netdev(eth->dummy_dev);
+	mtk_ppe_deinit(eth);
 	mtk_mdio_cleanup(eth);
 	mtk_hw_deinit(eth);
 }

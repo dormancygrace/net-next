@@ -688,9 +688,29 @@ int mtk_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
 	}
 }
 
-int mtk_eth_offload_init(struct mtk_eth *eth, u8 id)
+int mtk_eth_offload_init(struct mtk_eth *eth)
 {
-	if (!eth->ppe[id] || !eth->ppe[id]->foe_table)
-		return 0;
 	return rhashtable_init(&eth->flow_table, &mtk_flow_ht_params);
+}
+
+static void mtk_flow_entry_free(void *ptr, void *arg)
+{
+	struct mtk_flow_entry *entry = ptr;
+	struct mtk_eth *eth = arg;
+
+	mtk_foe_entry_clear(eth->ppe[entry->ppe_index], entry);
+	if (entry->wed_index >= 0)
+		mtk_wed_flow_remove(entry->wed_index);
+	kfree(entry);
+}
+
+/* Call after unregistering the net devices, while the PPEs, their clocks and
+ * WED are still available.
+ */
+void mtk_eth_offload_exit(struct mtk_eth *eth)
+{
+	if (!eth->ppe[0])
+		return;
+
+	rhashtable_free_and_destroy(&eth->flow_table, mtk_flow_entry_free, eth);
 }

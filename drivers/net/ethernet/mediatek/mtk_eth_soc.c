@@ -5399,11 +5399,11 @@ static int mtk_probe(struct platform_device *pdev)
 				err = -ENOMEM;
 				goto err_deinit_ppe;
 			}
-			err = mtk_eth_offload_init(eth, i);
-
-			if (err)
-				goto err_deinit_ppe;
 		}
+
+		err = mtk_eth_offload_init(eth);
+		if (err)
+			goto err_deinit_ppe;
 	}
 
 	/* we run 2 devices on the same DMA ring so we need a dummy device
@@ -5445,6 +5445,7 @@ static int mtk_probe(struct platform_device *pdev)
 err_unreg_netdev:
 	mtk_stop_reset_work(eth);
 	mtk_unreg_dev(eth);
+	mtk_eth_offload_exit(eth);
 err_deinit_ppe:
 	if (eth->dummy_dev) {
 		netif_napi_del(&eth->tx_napi);
@@ -5470,6 +5471,7 @@ static void mtk_remove(struct platform_device *pdev)
 
 	mtk_stop_reset_work(eth);
 	mtk_unreg_dev(eth);
+	mtk_eth_offload_exit(eth);
 	mtk_wed_exit();
 	netif_napi_del(&eth->tx_napi);
 	netif_napi_del(&eth->rx_napi);

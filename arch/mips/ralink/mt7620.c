@@ -204,11 +204,19 @@ static int __init mt7620_soc_dev_init(void)
 
 	soc_dev_attr->family = "Ralink";
 	soc_dev_attr->soc_id = mt7620_get_soc_id_name();
+	soc_dev_attr->revision = kasprintf(GFP_KERNEL, "%u.%u",
+					   mt7620_get_soc_ver(),
+					   mt7620_get_soc_eco());
+	if (!soc_dev_attr->revision) {
+		kfree(soc_dev_attr);
+		return -ENOMEM;
+	}
 
 	soc_dev_attr->data = soc_info_ptr;
 
 	soc_dev = soc_device_register(soc_dev_attr);
 	if (IS_ERR(soc_dev)) {
+		kfree(soc_dev_attr->revision);
 		kfree(soc_dev_attr);
 		return PTR_ERR(soc_dev);
 	}

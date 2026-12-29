@@ -2049,7 +2049,10 @@ mt7530_hw_vlan_update(struct mt7530_priv *priv, u16 vid,
 	u32 val;
 	int ret;
 
-	mt7530_vlan_cmd(priv, MT7530_VTCR_RD_VID, vid);
+	ret = mt7530_vlan_cmd(priv, MT7530_VTCR_RD_VID, vid);
+	if (ret)
+		return ret;
+
 	ret = regmap_read(priv->regmap, MT7530_VAWD1, &val);
 	if (ret)
 		return ret;
@@ -2059,9 +2062,7 @@ mt7530_hw_vlan_update(struct mt7530_priv *priv, u16 vid,
 	if (ret)
 		return ret;
 
-	mt7530_vlan_cmd(priv, MT7530_VTCR_WR_VID, vid);
-
-	return 0;
+	return mt7530_vlan_cmd(priv, MT7530_VTCR_WR_VID, vid);
 }
 
 static int

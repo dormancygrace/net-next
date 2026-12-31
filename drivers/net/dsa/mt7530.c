@@ -4661,6 +4661,33 @@ static const struct mt7530_rate_ops mt7988_rate_ops = {
 	.encode = mt7531_rate_limit,
 };
 
+/* MT7620 has no token bucket mode. The rate is rounded down to what a
+ * mantissa of up to 100 can express.
+ */
+static u32 mt7620_rate_limit(u32 rate)
+{
+	u32 exp = 0;
+
+	while (rate > MT7620_RATE_MANT_MAX && exp < MT7620_RATE_EXP_MAX) {
+		rate /= 10;
+		exp++;
+	}
+
+	return FIELD_PREP(ERLCR_EN_MASK, !!rate) |
+	       FIELD_PREP(ERLCR_EXP_MASK, exp) |
+	       FIELD_PREP(ERLCR_MANT_MASK,
+			  min_t(u32, rate, MT7620_RATE_MANT_MAX));
+}
+
+static const struct mt7530_rate_ops mt7620_rate_ops = {
+	.irlcr = MT7620_IRLCR,
+	.girlcr = MT7620_GIRLCR,
+	.min = 1,
+	.max = 1000000,
+	.encode = mt7620_rate_limit,
+	.release_ms = MT7620_RATE_RELEASE_MS,
+};
+
 static int mt753x_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 				     struct tc_tbf_qopt_offload *qopt)
 {
@@ -4692,6 +4719,79 @@ static int mt753x_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 	return 0;
 }
 
+/* With flow control a rate limiter of MT7620 that is disabled while it
+ * holds traffic back never lets go: an ingress limiter keeps pausing the
+ * link partner and an egress limiter keeps the queued frames. Let it go
+ * idle at the highest rate first.
+ */
+static void mt753x_rate_limit_off(struct mt7530_priv *priv, u32 reg)
+{
+	const struct mt7530_rate_ops *ops = priv->info->rate_ops;
+
+	if (ops->release_ms) {
+		regmap_write(priv->regmap, reg, ops->encode(ops->max));
+		fsleep(ops->release_ms * USEC_PER_MSEC);
+	}
+
+	regmap_write(priv->regmap, reg, 0);
+}
+
+static int mt7620_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
+				     struct tc_tbf_qopt_offload *qopt)
+{
+	struct tc_tbf_qopt_offload_replace_params *p = &qopt->replace_params;
+	struct mt7530_priv *priv = ds->priv;
+	u64 rate;
+
+	/* The limiter is the one of the port, not of a class. */
+	if (qopt->parent != TC_H_ROOT)
+		return -EOPNOTSUPP;
+
+	switch (qopt->command) {
+	case TC_TBF_REPLACE:
+		rate = div_u64(p->rate.rate_bytes_ps, 1000) << 3; /* kbps */
+		if (rate < mt7620_rate_ops.min || rate > mt7620_rate_ops.max) {
+			/* The qdisc goes on in software, without the limit
+			 * that an earlier configuration of it has set.
+			 */
+			if (qopt->handle == priv->ports[port].tbf_handle) {
+				priv->ports[port].tbf_handle = 0;
+				mt753x_rate_limit_off(priv,
+						      MT753X_ERLCR_P(port));
+			}
+			return -EOPNOTSUPP;
+		}
+
+		/* Count the preamble and the gap as the other chips do. */
+		regmap_update_bits(priv->regmap, MT7620_GERLCR,
+				   MT7620_BC_SUBTRACT | EGR_BC_MASK,
+				   EGR_BC_CRC_IPG_PREAMBLE);
+
+		priv->ports[port].tbf_handle = qopt->handle;
+
+		return regmap_write(priv->regmap, MT753X_ERLCR_P(port),
+				    mt7620_rate_limit(rate));
+	case TC_TBF_DESTROY:
+		/* A qdisc that replaces this one is set up before this one
+		 * is destroyed. Leave its limit alone.
+		 */
+		if (qopt->handle != priv->ports[port].tbf_handle)
+			return 0;
+
+		priv->ports[port].tbf_handle = 0;
+		mt753x_rate_limit_off(priv, MT753X_ERLCR_P(port));
+		return 0;
+	case TC_TBF_GRAFT:
+		/* A child qdisc does not change the limit of the port. */
+		return 0;
+	case TC_TBF_STATS:
+		/* No counters, but mark the qdisc as offloaded in a dump. */
+		return qopt->handle == priv->ports[port].tbf_handle ? 0 : -EOPNOTSUPP;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
 static int mt753x_port_policer_add(struct dsa_switch *ds, int port,
 				   const struct flow_action_police *policer,
 				   struct netlink_ext_ack *extack)
@@ -4711,6 +4811,12 @@ static int mt753x_port_policer_add(struct dsa_switch *ds, int port,
 		return -EINVAL;
 	}
 
+	/* Count the preamble and the gap as the egress limit does. */
+	if (ops->girlcr)
+		regmap_update_bits(priv->regmap, ops->girlcr,
+				   MT7620_BC_SUBTRACT | EGR_BC_MASK,
+				   EGR_BC_CRC_IPG_PREAMBLE);
+
 	return regmap_write(priv->regmap, ops->irlcr + port * 0x100,
 			    ops->encode(rate));
 }
@@ -4722,7 +4828,18 @@ static void mt753x_port_policer_del(struct dsa_switch *ds, int port)
 
 	ops = priv->info->rate_ops;
 	if (ops && ops->irlcr)
-		regmap_write(priv->regmap, ops->irlcr + port * 0x100, 0);
+		mt753x_rate_limit_off(priv, ops->irlcr + port * 0x100);
+}
+
+static int mt7620_setup_tc(struct dsa_switch *ds, int port,
+			   enum tc_setup_type type, void *type_data)
+{
+	switch (type) {
+	case TC_SETUP_QDISC_TBF:
+		return mt7620_tc_setup_qdisc_tbf(ds, port, type_data);
+	default:
+		return -EOPNOTSUPP;
+	}
 }
 
 static int mt7530_setup_tc(struct dsa_switch *ds, int port,
@@ -4869,6 +4986,8 @@ const struct mt753x_info mt753x_table[] = {
 		.reset_name = "esw",
 		.num_mib_counters = ARRAY_SIZE(mt7620_mib),
 		.has_acl = true,
+		.setup_tc = mt7620_setup_tc,
+		.rate_ops = &mt7620_rate_ops,
 		.vlan_find = mt7620_vlan_find,
 		.vlan_map = mt7620_vlan_map,
 		.sw_setup = mt7620_setup,

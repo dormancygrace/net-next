@@ -316,8 +316,19 @@ enum mt7530_vlan_egress_attr {
  * register. The registers of the other ports follow every 0x100.
  */
 #define MT753X_IRLCR			0x1800
+#define MT7620_IRLCR			0x1080
+
+/* MT7620 limits a port to ERLCR_MANT * 10^ERLCR_EXP kbit/s, with a mantissa
+ * of up to 100 and an exponent of up to 4.
+ */
+#define MT7620_RATE_MANT_MAX		100
+#define MT7620_RATE_EXP_MAX		4
+#define MT7620_RATE_RELEASE_MS		10
 
 #define MT753X_GERLCR			0x10e0
+#define MT7620_GERLCR			0x1f80
+#define MT7620_GIRLCR			0x1ff0
+#define  MT7620_BC_SUBTRACT		BIT(8)	/* take the bytes off instead */
 #define  EGR_BC_MASK			GENMASK(7, 0)
 #define  EGR_BC_CRC			0x4	/* crc */
 #define  EGR_BC_CRC_IPG_PREAMBLE	0x18	/* crc + ipg + preamble */
@@ -920,15 +931,21 @@ struct mt753x_pcs {
 /* struct mt7530_rate_ops - Rate limiters of a port
  * @irlcr:	Ingress rate limit register of port 0, or 0 if the ingress
  *		limiter is not offered
+ * @girlcr:	Global ingress rate limit register with the byte count
+ *		to add to a frame, or 0 to leave it alone
  * @min:	Lowest rate in kbit/s
  * @max:	Highest rate in kbit/s
  * @encode:	Register value that enables a limit of the given rate in kbit/s
+ * @release_ms:	Time to keep a limit at @max before it is disabled,
+ *		or 0 to disable it at once
  */
 struct mt7530_rate_ops {
 	u32 irlcr;
+	u32 girlcr;
 	u32 min;
 	u32 max;
 	u32 (*encode)(u32 rate);
+	unsigned int release_ms;
 };
 
 /* struct mt753x_info -	This is the main data structure for holding the specific

@@ -4513,11 +4513,6 @@ static int mt7530_acl_parse_action(struct flow_rule *fr,
 		return -EOPNOTSUPP;
 	}
 
-	/* There are no per-rule counters. */
-	if (!flow_action_hw_stats_check(&fr->action, extack,
-					FLOW_ACTION_HW_STATS_DISABLED_BIT))
-		return -EOPNOTSUPP;
-
 	switch (fr->action.entries[0].id) {
 	case FLOW_ACTION_ACCEPT:
 		/* Without match keys this would only turn the lookup on. */

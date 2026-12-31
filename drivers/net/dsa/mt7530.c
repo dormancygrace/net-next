@@ -4720,8 +4720,15 @@ static int mt753x_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 	switch (qopt->command) {
 	case TC_TBF_REPLACE:
 		rate = div_u64(p->rate.rate_bytes_ps, 1000) << 3; /* kbps */
+		priv->ports[port].tbf_handle = qopt->handle;
 		fallthrough;
 	case TC_TBF_DESTROY:
+		/* A qdisc that replaces this one is set up before this one
+		 * is destroyed. Leave its limit alone.
+		 */
+		if (qopt->handle != priv->ports[port].tbf_handle)
+			break;
+
 		regmap_update_bits(priv->regmap, MT753X_GERLCR, EGR_BC_MASK,
 				   EGR_BC_CRC_IPG_PREAMBLE);
 		regmap_write(priv->regmap, MT753X_ERLCR_P(port),
@@ -4769,8 +4776,8 @@ static int mt7620_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 			/* The qdisc goes on in software, without the limit
 			 * that an earlier configuration of it has set.
 			 */
-			if (qopt->handle == priv->tbf_handle[port]) {
-				priv->tbf_handle[port] = 0;
+			if (qopt->handle == priv->ports[port].tbf_handle) {
+				priv->ports[port].tbf_handle = 0;
 				mt753x_rate_limit_off(priv,
 						      MT753X_ERLCR_P(port));
 			}
@@ -4781,7 +4788,7 @@ static int mt7620_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 		regmap_update_bits(priv->regmap, MT7620_GERLCR, EGR_BC_MASK,
 				   EGR_BC_CRC_IPG_PREAMBLE);
 
-		priv->tbf_handle[port] = qopt->handle;
+		priv->ports[port].tbf_handle = qopt->handle;
 
 		return regmap_write(priv->regmap, MT753X_ERLCR_P(port),
 				    mt7620_rate_limit(rate));
@@ -4789,10 +4796,10 @@ static int mt7620_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 		/* A qdisc that replaces this one is set up before this one
 		 * is destroyed. Leave its limit alone.
 		 */
-		if (qopt->handle != priv->tbf_handle[port])
+		if (qopt->handle != priv->ports[port].tbf_handle)
 			return 0;
 
-		priv->tbf_handle[port] = 0;
+		priv->ports[port].tbf_handle = 0;
 		mt753x_rate_limit_off(priv, MT753X_ERLCR_P(port));
 		return 0;
 	case TC_TBF_GRAFT:
@@ -4800,7 +4807,7 @@ static int mt7620_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 		return 0;
 	case TC_TBF_STATS:
 		/* No counters, but mark the qdisc as offloaded in a dump. */
-		return qopt->handle == priv->tbf_handle[port] ? 0 : -EOPNOTSUPP;
+		return qopt->handle == priv->ports[port].tbf_handle ? 0 : -EOPNOTSUPP;
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -5011,8 +5018,8 @@ static int mt7620_tc_setup_qdisc_ets(struct dsa_switch *ds, int port,
 		 * time its child is destroyed along with it.
 		 */
 		if (qopt->parent != TC_H_ROOT &&
-		    (!priv->tbf_handle[port] ||
-		     TC_H_MAJ(qopt->parent) != priv->tbf_handle[port])) {
+		    (!priv->ports[port].tbf_handle ||
+		     TC_H_MAJ(qopt->parent) != priv->ports[port].tbf_handle)) {
 			ret = -EOPNOTSUPP;
 			break;
 		}

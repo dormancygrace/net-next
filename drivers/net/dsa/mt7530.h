@@ -915,6 +915,7 @@ struct mt7530_mib_counter {
  * @pm:		The matrix used to show all connections with the port.
  * @pvid:	The VLAN specified is to be considered a PVID at ingress.  Any
  *		untagged frames will be assigned to the related VLAN.
+ * @tbf_handle:	Handle of the TBF qdisc that set the egress rate limit, or 0
  * @sgmii_pcs:	Pointer to PCS instance for SerDes ports
  * @stats:	Cached port statistics for MDIO-connected switches
  * @mib:	Software extension of narrow hardware counters
@@ -924,6 +925,7 @@ struct mt7530_port {
 	bool isolated;
 	u32 pm;
 	u16 pvid;
+	u32 tbf_handle;
 	struct phylink_pcs *sgmii_pcs;
 	struct rtnl_link_stats64 stats;
 	struct mt7530_mib_counter *mib;
@@ -1124,7 +1126,6 @@ struct mt7530_acl {
  * @mib_port_intervals:	MT7620 CPU polls since the last full-port sample
  * @sysc:		System controller containing the integrated switch mode
  * @acl:		Offloaded flower filters and the table entries they use
- * @tbf_handle:	Handle of the offloaded root TBF qdisc of each port, or 0
  * @ets_handle:	Handle of the offloaded ETS qdisc of each port, or 0
  * @ets_ports:	Ports with an offloaded ETS qdisc
  * @ets_queue:	Egress queue of each user priority while @ets_ports is not
@@ -1164,7 +1165,6 @@ struct mt7530_priv {
 	u8 mib_port_intervals;
 	struct regmap *sysc;
 	struct mt7530_acl acl;
-	u32 tbf_handle[MT7530_NUM_PORTS];
 	u32 ets_handle[MT7530_NUM_PORTS];
 	u8 ets_ports;
 	u8 ets_queue[IEEE_8021Q_MAX_PRIORITIES];

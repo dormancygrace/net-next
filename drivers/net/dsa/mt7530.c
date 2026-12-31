@@ -4706,6 +4706,23 @@ static int mt753x_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 	return 0;
 }
 
+/* With flow control a rate limiter of MT7620 that is disabled while it
+ * holds traffic back never lets go: an ingress limiter keeps pausing the
+ * link partner and an egress limiter keeps the queued frames. Let it go
+ * idle at the highest rate first.
+ */
+static void mt753x_rate_limit_off(struct mt7530_priv *priv, u32 reg)
+{
+	const struct mt7530_rate_ops *ops = priv->info->rate_ops;
+
+	if (ops->release_ms) {
+		regmap_write(priv->regmap, reg, ops->encode(ops->max));
+		fsleep(ops->release_ms * USEC_PER_MSEC);
+	}
+
+	regmap_write(priv->regmap, reg, 0);
+}
+
 static int mt7620_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 				     struct tc_tbf_qopt_offload *qopt)
 {
@@ -4726,7 +4743,8 @@ static int mt7620_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 		return regmap_write(priv->regmap, MT753X_ERLCR_P(port),
 				    mt7620_rate_limit(rate));
 	case TC_TBF_DESTROY:
-		return regmap_write(priv->regmap, MT753X_ERLCR_P(port), 0);
+		mt753x_rate_limit_off(priv, MT753X_ERLCR_P(port));
+		return 0;
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -4764,25 +4782,10 @@ static void mt753x_port_policer_del(struct dsa_switch *ds, int port)
 {
 	struct mt7530_priv *priv = ds->priv;
 	const struct mt7530_rate_ops *ops;
-	u32 reg;
 
 	ops = priv->info->rate_ops;
-	if (!ops)
-		return;
-
-	reg = ops->irlcr + port * 0x100;
-
-	/* With flow control the MT7620 limiter holds the link partner off
-	 * with pause frames instead of dropping. Disabled while it does so,
-	 * it keeps pausing and the port receives nothing more. Let it go
-	 * idle at the highest rate first.
-	 */
-	if (ops->release_ms) {
-		regmap_write(priv->regmap, reg, ops->encode(ops->max));
-		fsleep(ops->release_ms * USEC_PER_MSEC);
-	}
-
-	regmap_write(priv->regmap, reg, 0);
+	if (ops)
+		mt753x_rate_limit_off(priv, ops->irlcr + port * 0x100);
 }
 
 static int mt7620_setup_tc(struct dsa_switch *ds, int port,

@@ -4081,6 +4081,27 @@ static int mt7530_acl_write_pattern(struct mt7530_priv *priv, int port,
 				ACL_PAT_WORD(pat->word));
 }
 
+/* A rule that is hit always decides the user priority of the frame, as the
+ * ACL outweighs the other priority sources. Rules that are not meant to
+ * change it repeat the default priority of the port.
+ */
+static u32 mt7530_acl_action(struct mt7530_priv *priv,
+			     const struct mt7530_acl_rule *rule)
+{
+	u32 pri = rule->pri;
+	u32 val;
+
+	if (!rule->set_pri) {
+		pri = 0;
+		if (priv->info->has_port_prio &&
+		    !regmap_read(priv->regmap, MT7530_PPBV1_P(rule->port),
+				 &val))
+			pri = FIELD_GET(G0_PORT_PRI_MASK, val);
+	}
+
+	return ACL_ACT_PORT_FW(rule->fw) | ACL_ACT_PRI_USER(pri);
+}
+
 /* Program @rule, or nothing if it is NULL, into the rule slot @index. The
  * slot is taken out of use first, so that it never combines the mask of one
  * rule with the action of another.
@@ -4097,7 +4118,7 @@ static int mt7530_acl_write_rule(struct mt7530_priv *priv, unsigned int index,
 		return ret;
 
 	if (rule) {
-		fw = ACL_ACT_PORT_FW(rule->fw) | ACL_ACT_PRI_USER(rule->pri);
+		fw = mt7530_acl_action(priv, rule);
 		for (i = 0; i < rule->num_patterns; i++)
 			mask |= BIT_ULL(rule->patterns[i].index);
 	}
@@ -4531,6 +4552,7 @@ static int mt7530_acl_parse_action(struct flow_rule *fr,
 		}
 		rule->fw = TO_CPU_FW_SYSTEM_DEFAULT;
 		rule->pri = act->priority;
+		rule->set_pri = true;
 		break;
 	case FLOW_ACTION_ACCEPT:
 		/* Without match keys this would only turn the lookup on. */
@@ -4819,6 +4841,58 @@ static int mt753x_port_policer_add(struct dsa_switch *ds, int port,
 			    ops->encode(rate));
 }
 
+static int mt753x_port_get_default_prio(struct dsa_switch *ds, int port)
+{
+	struct mt7530_priv *priv = ds->priv;
+	u32 val;
+	int ret;
+
+	if (!priv->info->has_port_prio)
+		return 0;
+
+	ret = regmap_read(priv->regmap, MT7530_PPBV1_P(port), &val);
+	if (ret)
+		return ret;
+
+	return FIELD_GET(G0_PORT_PRI_MASK, val);
+}
+
+static int mt753x_port_set_default_prio(struct dsa_switch *ds, int port,
+					u8 prio)
+{
+	struct mt7530_priv *priv = ds->priv;
+	struct mt7530_acl *acl = &priv->acl;
+	unsigned int i;
+	int ret;
+
+	if (!priv->info->has_port_prio)
+		return -EOPNOTSUPP;
+
+	if (prio > FIELD_MAX(G0_PORT_PRI_MASK))
+		return -EINVAL;
+
+	mutex_lock(&priv->reg_mutex);
+
+	/* The priority of the port VLAN is the one of untagged frames. */
+	ret = regmap_update_bits(priv->regmap, MT7530_PPBV1_P(port),
+				 G0_PORT_PRI_MASK,
+				 FIELD_PREP(G0_PORT_PRI_MASK, prio));
+
+	/* The ACL rules of the port repeat it. */
+	for (i = 0; !ret && i < acl->num_rules; i++) {
+		const struct mt7530_acl_rule *rule = acl->rules[i];
+
+		if (rule->port == port && !rule->set_pri)
+			ret = mt7530_acl_write(priv, MT7530_VTCR_WR_ACL_ACTION,
+					       i, mt7530_acl_action(priv, rule),
+					       0);
+	}
+
+	mutex_unlock(&priv->reg_mutex);
+
+	return ret;
+}
+
 static void mt753x_port_policer_del(struct dsa_switch *ds, int port)
 {
 	struct mt7530_priv *priv = ds->priv;
@@ -4947,6 +5021,8 @@ static const struct dsa_switch_ops mt7530_switch_ops = {
 	.cls_flower_del		= mt753x_cls_flower_del,
 	.port_policer_add	= mt753x_port_policer_add,
 	.port_policer_del	= mt753x_port_policer_del,
+	.port_get_default_prio	= mt753x_port_get_default_prio,
+	.port_set_default_prio	= mt753x_port_set_default_prio,
 	.port_setup_tc		= mt753x_setup_tc,
 	.port_hsr_join		= mt753x_port_hsr_join,
 	.port_hsr_leave		= dsa_port_simple_hsr_leave,
@@ -4984,6 +5060,7 @@ const struct mt753x_info mt753x_table[] = {
 		.reset_name = "esw",
 		.num_mib_counters = ARRAY_SIZE(mt7620_mib),
 		.has_acl = true,
+		.has_port_prio = true,
 		.setup_tc = mt7620_setup_tc,
 		.rate_ops = &mt7620_rate_ops,
 		.vlan_find = mt7620_vlan_find,

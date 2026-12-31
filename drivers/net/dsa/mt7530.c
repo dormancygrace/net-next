@@ -19,6 +19,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
+#include <linux/unaligned.h>
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>
 #include <net/dsa.h>
@@ -3941,6 +3942,10 @@ mt753x_teardown(struct dsa_switch *ds)
 		cancel_delayed_work_sync(&priv->stats_work);
 	if (priv->info->teardown_mdio)
 		priv->info->teardown_mdio(priv);
+
+	/* The filters are gone with the user ports, unless setup failed. */
+	while (priv->acl.num_rules)
+		kfree(priv->acl.rules[--priv->acl.num_rules]);
 }
 
 static bool mt753x_support_eee(struct dsa_switch *ds, int port)
@@ -4029,6 +4034,508 @@ mt753x_conduit_state_change(struct dsa_switch *ds,
 
 	regmap_update_bits(priv->regmap, MT753X_MFC,
 			   MT7530_CPU_EN | MT7530_CPU_PORT_MASK, val);
+}
+
+/* The ACL consists of three tables behind the VLAN table access registers.
+ * A pattern compares one 16-bit word of the frame, at an offset from the
+ * start of the MAC, IP or TCP/UDP header, on a set of ingress ports. A rule
+ * mask selects the patterns that must all match for the rule with the same
+ * index to hit, and the rule action says what happens to the frame then.
+ *
+ * Rules are kept sorted by filter priority and without gaps, with the lowest
+ * index winning when several rules hit. A rule with an empty mask never hits.
+ */
+static int mt7530_acl_write(struct mt7530_priv *priv, enum mt7530_vlan_cmd cmd,
+			    unsigned int index, u32 vawd1, u32 vawd2)
+{
+	int ret;
+
+	ret = mt7620_vlan_wait_idle(priv);
+	if (ret)
+		return ret;
+
+	ret = regmap_write(priv->regmap, MT7530_VAWD1, vawd1);
+	if (ret)
+		return ret;
+
+	ret = regmap_write(priv->regmap, MT7530_VAWD2, vawd2);
+	if (ret)
+		return ret;
+
+	return mt7530_vlan_cmd(priv, cmd, index);
+}
+
+static int mt7530_acl_write_pattern(struct mt7530_priv *priv, int port,
+				    const struct mt7530_acl_pattern *pat)
+{
+	return mt7530_acl_write(priv, MT7530_VTCR_WR_ACL_PATTERN, pat->index,
+				ACL_PAT_MASK(pat->mask) |
+				ACL_PAT_VALUE(pat->value),
+				ACL_PAT_EN | ACL_PAT_BASE(pat->base) |
+				ACL_PAT_PORTS(BIT(port)) |
+				ACL_PAT_WORD(pat->word));
+}
+
+/* Program @rule, or nothing if it is NULL, into the rule slot @index. The
+ * slot is taken out of use first, so that it never combines the mask of one
+ * rule with the action of another.
+ */
+static int mt7530_acl_write_rule(struct mt7530_priv *priv, unsigned int index,
+				 const struct mt7530_acl_rule *rule)
+{
+	u64 mask = 0;
+	u32 fw = 0;
+	int i, ret;
+
+	ret = mt7530_acl_write(priv, MT7530_VTCR_WR_ACL_MASK, index, 0, 0);
+	if (ret)
+		return ret;
+
+	if (rule) {
+		fw = ACL_ACT_PORT_FW(rule->fw);
+		for (i = 0; i < rule->num_patterns; i++)
+			mask |= BIT_ULL(rule->patterns[i].index);
+	}
+
+	ret = mt7530_acl_write(priv, MT7530_VTCR_WR_ACL_ACTION, index, fw, 0);
+	if (ret || !rule)
+		return ret;
+
+	return mt7530_acl_write(priv, MT7530_VTCR_WR_ACL_MASK, index,
+				lower_32_bits(mask), upper_32_bits(mask));
+}
+
+static void mt7530_acl_free_patterns(struct mt7530_priv *priv,
+				     struct mt7530_acl_rule *rule,
+				     unsigned int count)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		u8 index = rule->patterns[i].index;
+
+		mt7530_acl_write(priv, MT7530_VTCR_WR_ACL_PATTERN, index, 0, 0);
+		__clear_bit(index, priv->acl.patterns);
+	}
+}
+
+/* Move the rules from @pos on one slot up. Each rule is copied to the slot
+ * above it before its own slot is reused, so no frame misses its rule.
+ */
+static int mt7530_acl_open_slot(struct mt7530_priv *priv, unsigned int pos)
+{
+	struct mt7530_acl *acl = &priv->acl;
+	unsigned int i;
+	int ret;
+
+	for (i = acl->num_rules; i > pos; i--) {
+		ret = mt7530_acl_write_rule(priv, i, acl->rules[i - 1]);
+		if (ret)
+			goto err_restore;
+		acl->rules[i] = acl->rules[i - 1];
+	}
+
+	return 0;
+
+err_restore:
+	for (; i < acl->num_rules; i++) {
+		mt7530_acl_write_rule(priv, i, acl->rules[i + 1]);
+		acl->rules[i] = acl->rules[i + 1];
+	}
+	mt7530_acl_write_rule(priv, acl->num_rules, NULL);
+	acl->rules[acl->num_rules] = NULL;
+
+	return ret;
+}
+
+static int mt7530_acl_add(struct mt7530_priv *priv,
+			  struct mt7530_acl_rule *rule,
+			  struct netlink_ext_ack *extack)
+{
+	struct mt7530_acl *acl = &priv->acl;
+	unsigned int pos, i;
+	int ret;
+
+	lockdep_assert_held(&priv->reg_mutex);
+
+	if (acl->num_rules == MT7530_ACL_NUM_RULES) {
+		NL_SET_ERR_MSG_MOD(extack, "ACL rule table is full");
+		return -ENOSPC;
+	}
+
+	if (rule->num_patterns > MT7530_ACL_NUM_PATTERNS -
+	    bitmap_weight(acl->patterns, MT7530_ACL_NUM_PATTERNS)) {
+		NL_SET_ERR_MSG_MOD(extack, "ACL pattern table is full");
+		return -ENOSPC;
+	}
+
+	/* Patterns do nothing until a rule mask refers to them. */
+	for (i = 0; i < rule->num_patterns; i++) {
+		struct mt7530_acl_pattern *pat = &rule->patterns[i];
+
+		pat->index = find_first_zero_bit(acl->patterns,
+						 MT7530_ACL_NUM_PATTERNS);
+		__set_bit(pat->index, acl->patterns);
+
+		ret = mt7530_acl_write_pattern(priv, rule->port, pat);
+		if (ret) {
+			i++;
+			goto err_free_patterns;
+		}
+	}
+
+	/* A filter goes behind the filters of the same priority. */
+	for (pos = 0; pos < acl->num_rules; pos++)
+		if (acl->rules[pos]->prio > rule->prio)
+			break;
+
+	ret = mt7530_acl_open_slot(priv, pos);
+	if (ret)
+		goto err_free_patterns;
+
+	ret = mt7530_acl_write_rule(priv, pos, rule);
+	if (ret)
+		goto err_close_slot;
+
+	acl->rules[pos] = rule;
+	acl->num_rules++;
+
+	if (!acl->port_rules[rule->port]++) {
+		ret = regmap_set_bits(priv->regmap, MT7530_PCR_P(rule->port),
+				      PORT_ACL_EN);
+		if (ret) {
+			acl->port_rules[rule->port]--;
+			acl->num_rules--;
+			goto err_close_slot;
+		}
+	}
+
+	return 0;
+
+err_close_slot:
+	for (i = pos; i < acl->num_rules; i++) {
+		mt7530_acl_write_rule(priv, i, acl->rules[i + 1]);
+		acl->rules[i] = acl->rules[i + 1];
+	}
+	mt7530_acl_write_rule(priv, acl->num_rules, NULL);
+	acl->rules[acl->num_rules] = NULL;
+	i = rule->num_patterns;
+err_free_patterns:
+	mt7530_acl_free_patterns(priv, rule, i);
+	NL_SET_ERR_MSG_MOD(extack, "Failed to write the ACL tables");
+
+	return ret;
+}
+
+static int mt7530_acl_del(struct mt7530_priv *priv, int port,
+			  unsigned long cookie)
+{
+	struct mt7530_acl *acl = &priv->acl;
+	struct mt7530_acl_rule *rule;
+	unsigned int pos, i;
+	int ret = 0, err;
+
+	lockdep_assert_held(&priv->reg_mutex);
+
+	for (pos = 0; pos < acl->num_rules; pos++)
+		if (acl->rules[pos]->cookie == cookie &&
+		    acl->rules[pos]->port == port)
+			break;
+
+	if (pos == acl->num_rules)
+		return -ENOENT;
+
+	rule = acl->rules[pos];
+
+	if (!--acl->port_rules[port])
+		ret = regmap_clear_bits(priv->regmap, MT7530_PCR_P(port),
+					PORT_ACL_EN);
+
+	/* Overwriting the slot removes the rule. The rules behind it move
+	 * one slot down, each staying in its old slot until the copy works.
+	 */
+	acl->num_rules--;
+	for (i = pos; i < acl->num_rules; i++) {
+		err = mt7530_acl_write_rule(priv, i, acl->rules[i + 1]);
+		ret = ret ? : err;
+		acl->rules[i] = acl->rules[i + 1];
+	}
+	err = mt7530_acl_write_rule(priv, acl->num_rules, NULL);
+	ret = ret ? : err;
+	acl->rules[acl->num_rules] = NULL;
+
+	mt7530_acl_free_patterns(priv, rule, rule->num_patterns);
+	kfree(rule);
+
+	return ret;
+}
+
+static void mt7530_acl_match(struct mt7530_acl_rule *rule,
+			     enum mt7530_acl_base base, unsigned int word,
+			     u16 value, u16 mask)
+{
+	struct mt7530_acl_pattern *pat;
+
+	if (!mask || WARN_ON(rule->num_patterns == MT7530_ACL_RULE_PATTERNS))
+		return;
+
+	pat = &rule->patterns[rule->num_patterns++];
+	pat->base = base;
+	pat->word = word;
+	pat->value = value & mask;
+	pat->mask = mask;
+}
+
+/* Match a field in network byte order that is @len bytes long and starts at
+ * the 16-bit word @word of its header.
+ */
+static void mt7530_acl_match_field(struct mt7530_acl_rule *rule,
+				   enum mt7530_acl_base base,
+				   unsigned int word, const void *value,
+				   const void *mask, unsigned int len)
+{
+	unsigned int i;
+
+	for (i = 0; i < len; i += 2)
+		mt7530_acl_match(rule, base, word + i / 2,
+				 get_unaligned_be16(value + i),
+				 get_unaligned_be16(mask + i));
+}
+
+static int mt7530_acl_parse_match(struct flow_rule *fr,
+				  struct mt7530_acl_rule *rule,
+				  struct netlink_ext_ack *extack)
+{
+	struct flow_dissector *dissector = fr->match.dissector;
+	u16 n_proto = 0;
+	u8 ip_proto = 0;
+
+	if (dissector->used_keys &
+	    ~(BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
+	      BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
+	      BIT_ULL(FLOW_DISSECTOR_KEY_ETH_ADDRS) |
+	      BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
+	      BIT_ULL(FLOW_DISSECTOR_KEY_IPV6_ADDRS) |
+	      BIT_ULL(FLOW_DISSECTOR_KEY_PORTS))) {
+		NL_SET_ERR_MSG_MOD(extack, "Unsupported match key");
+		return -EOPNOTSUPP;
+	}
+
+	if (flow_rule_match_has_control_flags(fr, extack))
+		return -EOPNOTSUPP;
+
+	if (flow_rule_match_key(fr, FLOW_DISSECTOR_KEY_ETH_ADDRS)) {
+		struct flow_match_eth_addrs match;
+
+		flow_rule_match_eth_addrs(fr, &match);
+		mt7530_acl_match_field(rule, MT7530_ACL_BASE_MAC, 0,
+				       match.key->dst, match.mask->dst,
+				       ETH_ALEN);
+		mt7530_acl_match_field(rule, MT7530_ACL_BASE_MAC, 3,
+				       match.key->src, match.mask->src,
+				       ETH_ALEN);
+	}
+
+	if (flow_rule_match_key(fr, FLOW_DISSECTOR_KEY_BASIC)) {
+		struct flow_match_basic match;
+
+		flow_rule_match_basic(fr, &match);
+		if (match.mask->n_proto) {
+			if (match.mask->n_proto != htons(0xffff)) {
+				NL_SET_ERR_MSG_MOD(extack,
+						   "EtherType must be matched exactly");
+				return -EOPNOTSUPP;
+			}
+			n_proto = ntohs(match.key->n_proto);
+		}
+		if (match.mask->ip_proto) {
+			if (match.mask->ip_proto != 0xff) {
+				NL_SET_ERR_MSG_MOD(extack,
+						   "IP protocol must be matched exactly");
+				return -EOPNOTSUPP;
+			}
+			ip_proto = match.key->ip_proto;
+		}
+	}
+
+	if (ip_proto && n_proto != ETH_P_IP && n_proto != ETH_P_IPV6) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "IP protocol needs the IPv4 or IPv6 EtherType");
+		return -EOPNOTSUPP;
+	}
+
+	/* The MAC header patterns count VLAN tags in, so the EtherType is
+	 * only found in untagged frames. The switch locates the IP headers
+	 * by itself, so recognize IP by the version field instead.
+	 */
+	switch (n_proto) {
+	case 0:
+		break;
+	case ETH_P_IP:
+		mt7530_acl_match(rule, MT7530_ACL_BASE_IP, 0, 0x4000, 0xf000);
+		if (ip_proto)
+			mt7530_acl_match(rule, MT7530_ACL_BASE_IP, 4, ip_proto,
+					 0x00ff);
+		break;
+	case ETH_P_IPV6:
+		mt7530_acl_match(rule, MT7530_ACL_BASE_IPV6, 0, 0x6000,
+				 0xf000);
+		if (ip_proto)
+			mt7530_acl_match(rule, MT7530_ACL_BASE_IPV6, 3,
+					 ip_proto << 8, 0xff00);
+		break;
+	default:
+		mt7530_acl_match(rule, MT7530_ACL_BASE_MAC, 6, n_proto, 0xffff);
+		break;
+	}
+
+	if (flow_rule_match_key(fr, FLOW_DISSECTOR_KEY_IPV4_ADDRS)) {
+		struct flow_match_ipv4_addrs match;
+
+		if (n_proto != ETH_P_IP) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "IPv4 addresses need the IPv4 EtherType");
+			return -EOPNOTSUPP;
+		}
+
+		flow_rule_match_ipv4_addrs(fr, &match);
+		mt7530_acl_match_field(rule, MT7530_ACL_BASE_IP, 6,
+				       &match.key->src, &match.mask->src,
+				       sizeof(match.key->src));
+		mt7530_acl_match_field(rule, MT7530_ACL_BASE_IP, 8,
+				       &match.key->dst, &match.mask->dst,
+				       sizeof(match.key->dst));
+	}
+
+	if (flow_rule_match_key(fr, FLOW_DISSECTOR_KEY_IPV6_ADDRS)) {
+		struct flow_match_ipv6_addrs match;
+
+		if (n_proto != ETH_P_IPV6) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "IPv6 addresses need the IPv6 EtherType");
+			return -EOPNOTSUPP;
+		}
+
+		flow_rule_match_ipv6_addrs(fr, &match);
+		mt7530_acl_match_field(rule, MT7530_ACL_BASE_IPV6, 4,
+				       &match.key->src, &match.mask->src,
+				       sizeof(match.key->src));
+		mt7530_acl_match_field(rule, MT7530_ACL_BASE_IPV6, 12,
+				       &match.key->dst, &match.mask->dst,
+				       sizeof(match.key->dst));
+	}
+
+	if (flow_rule_match_key(fr, FLOW_DISSECTOR_KEY_PORTS)) {
+		struct flow_match_ports match;
+
+		if (ip_proto != IPPROTO_TCP && ip_proto != IPPROTO_UDP) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "L4 ports need the TCP or UDP protocol");
+			return -EOPNOTSUPP;
+		}
+
+		flow_rule_match_ports(fr, &match);
+		mt7530_acl_match(rule, MT7530_ACL_BASE_L4, 0,
+				 ntohs(match.key->src), ntohs(match.mask->src));
+		mt7530_acl_match(rule, MT7530_ACL_BASE_L4, 1,
+				 ntohs(match.key->dst), ntohs(match.mask->dst));
+	}
+
+	if (!rule->num_patterns) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "A filter that matches every frame cannot be offloaded");
+		return -EOPNOTSUPP;
+	}
+
+	return 0;
+}
+
+static int mt7530_acl_parse_action(struct flow_rule *fr,
+				   struct mt7530_acl_rule *rule,
+				   struct netlink_ext_ack *extack)
+{
+	if (!flow_offload_has_one_action(&fr->action)) {
+		NL_SET_ERR_MSG_MOD(extack, "Exactly one action is supported");
+		return -EOPNOTSUPP;
+	}
+
+	switch (fr->action.entries[0].id) {
+	case FLOW_ACTION_DROP:
+		rule->fw = TO_CPU_FW_DROP;
+		break;
+	case FLOW_ACTION_TRAP:
+		rule->fw = TO_CPU_FW_CPU_ONLY;
+		break;
+	default:
+		NL_SET_ERR_MSG_MOD(extack,
+				   "Only the drop and trap actions are supported");
+		return -EOPNOTSUPP;
+	}
+
+	return 0;
+}
+
+static int mt753x_cls_flower_add(struct dsa_switch *ds, int port,
+				 struct flow_cls_offload *cls, bool ingress)
+{
+	struct flow_rule *fr = flow_cls_offload_flow_rule(cls);
+	struct netlink_ext_ack *extack = cls->common.extack;
+	struct mt7530_priv *priv = ds->priv;
+	struct mt7530_acl_rule *rule;
+	int ret;
+
+	if (!priv->info->has_acl)
+		return -EOPNOTSUPP;
+
+	if (!ingress) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "Only ingress filters can be offloaded");
+		return -EOPNOTSUPP;
+	}
+
+	if (cls->common.chain_index) {
+		NL_SET_ERR_MSG_MOD(extack, "Only chain 0 can be offloaded");
+		return -EOPNOTSUPP;
+	}
+
+	rule = kzalloc_obj(*rule);
+	if (!rule)
+		return -ENOMEM;
+
+	rule->cookie = cls->cookie;
+	rule->prio = cls->common.prio;
+	rule->port = port;
+
+	ret = mt7530_acl_parse_match(fr, rule, extack);
+	if (!ret)
+		ret = mt7530_acl_parse_action(fr, rule, extack);
+
+	if (!ret) {
+		mutex_lock(&priv->reg_mutex);
+		ret = mt7530_acl_add(priv, rule, extack);
+		mutex_unlock(&priv->reg_mutex);
+	}
+
+	if (ret)
+		kfree(rule);
+
+	return ret;
+}
+
+static int mt753x_cls_flower_del(struct dsa_switch *ds, int port,
+				 struct flow_cls_offload *cls, bool ingress)
+{
+	struct mt7530_priv *priv = ds->priv;
+	int ret;
+
+	if (!priv->info->has_acl || !ingress)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&priv->reg_mutex);
+	ret = mt7530_acl_del(priv, port, cls->cookie);
+	mutex_unlock(&priv->reg_mutex);
+
+	return ret;
 }
 
 static int mt753x_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
@@ -4173,6 +4680,8 @@ static const struct dsa_switch_ops mt7530_switch_ops = {
 	.support_eee		= mt753x_support_eee,
 	.set_mac_eee		= mt753x_set_mac_eee,
 	.conduit_state_change	= mt753x_conduit_state_change,
+	.cls_flower_add		= mt753x_cls_flower_add,
+	.cls_flower_del		= mt753x_cls_flower_del,
 	.port_setup_tc		= mt753x_setup_tc,
 	.port_hsr_join		= mt753x_port_hsr_join,
 	.port_hsr_leave		= dsa_port_simple_hsr_leave,

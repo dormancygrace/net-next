@@ -278,6 +278,8 @@ enum mt7530_acl_base {
  */
 #define  ACL_ACT_PORT_FW_MASK		GENMASK(2, 0)
 #define  ACL_ACT_PORT_FW(x)		FIELD_PREP(ACL_ACT_PORT_FW_MASK, x)
+#define  ACL_ACT_PRI_USER_MASK		GENMASK(6, 4)
+#define  ACL_ACT_PRI_USER(x)		FIELD_PREP(ACL_ACT_PRI_USER_MASK, x)
 
 #define MT7530_ACL_NUM_PATTERNS		64
 #define MT7530_ACL_NUM_RULES		32
@@ -1035,6 +1037,7 @@ struct mt7530_acl_pattern {
  * @prio:	Priority of the filter, lower values are matched first
  * @port:	Ingress port
  * @fw:		Forwarding decision, from enum mt753x_to_cpu_fw
+ * @pri:	User priority given to the frame
  * @num_patterns: Number of entries used in @patterns
  * @patterns:	Frame words that must all match
  */
@@ -1043,6 +1046,7 @@ struct mt7530_acl_rule {
 	u32 prio;
 	u8 port;
 	u8 fw;
+	u8 pri;
 	u8 num_patterns;
 	struct mt7530_acl_pattern patterns[MT7530_ACL_RULE_PATTERNS];
 };

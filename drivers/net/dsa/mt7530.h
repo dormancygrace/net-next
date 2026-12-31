@@ -312,6 +312,11 @@ enum mt7530_vlan_egress_attr {
 #define  ERLCR_TBF_MODE_MASK		BIT(7)
 #define  ERLCR_MANT_MASK		GENMASK(6, 0)
 
+/* Ingress rate limit of port 0, with the fields of the egress rate limit
+ * register. The registers of the other ports follow every 0x100.
+ */
+#define MT753X_IRLCR			0x1800
+
 #define MT753X_GERLCR			0x10e0
 #define  EGR_BC_MASK			GENMASK(7, 0)
 #define  EGR_BC_CRC			0x4	/* crc */
@@ -912,6 +917,20 @@ struct mt753x_pcs {
 	int port;
 };
 
+/* struct mt7530_rate_ops - Rate limiters of a port
+ * @irlcr:	Ingress rate limit register of port 0, or 0 if the ingress
+ *		limiter is not offered
+ * @min:	Lowest rate in kbit/s
+ * @max:	Highest rate in kbit/s
+ * @encode:	Register value that enables a limit of the given rate in kbit/s
+ */
+struct mt7530_rate_ops {
+	u32 irlcr;
+	u32 min;
+	u32 max;
+	u32 (*encode)(u32 rate);
+};
+
 /* struct mt753x_info -	This is the main data structure for holding the specific
  *			part for each supported device
  * @id:			Holding the identifier to a switch model
@@ -930,6 +949,7 @@ struct mt753x_pcs {
  * @pcs_ops:		Holding the pointer to the MAC PCS operations structure
  * @setup_tc:		Optional hardware traffic control operations
  * @has_acl:		The ACL tables follow the MT7530 layout and are usable
+ * @rate_ops:		Port rate limiters, or NULL if there are none
  * @vlan_find:		Find a mapping or an unused slot for a new VID
  * @vlan_map:		Program a VID or retire a slot after its last user
  * @stats_ops:		Counter layout, readout and polling operations
@@ -957,6 +977,7 @@ struct mt753x_info {
 	const char *reset_name;
 	unsigned int num_mib_counters;
 	bool has_acl;
+	const struct mt7530_rate_ops *rate_ops;
 
 	const struct mt7530_stats_ops *stats_ops;
 	const struct phylink_mac_ops *phylink_mac_ops;

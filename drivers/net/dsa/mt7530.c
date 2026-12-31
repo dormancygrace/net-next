@@ -4781,6 +4781,12 @@ static int mt7620_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 		return regmap_write(priv->regmap, MT753X_ERLCR_P(port),
 				    mt7620_rate_limit(rate));
 	case TC_TBF_DESTROY:
+		/* A qdisc that replaces this one is set up before this one
+		 * is destroyed. Leave its limit alone.
+		 */
+		if (qopt->handle != priv->tbf_handle[port])
+			return 0;
+
 		priv->tbf_handle[port] = 0;
 		mt753x_rate_limit_off(priv, MT753X_ERLCR_P(port));
 		return 0;

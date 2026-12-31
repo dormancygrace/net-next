@@ -4081,10 +4081,6 @@ static int mt7530_acl_write_pattern(struct mt7530_priv *priv, int port,
 				ACL_PAT_WORD(pat->word));
 }
 
-/* Program @rule, or nothing if it is NULL, into the rule slot @index. The
- * slot is taken out of use first, so that it never combines the mask of one
- * rule with the action of another.
- */
 /* A rule that is hit always decides the user priority of the frame, as the
  * ACL outweighs the other priority sources. Rules that are not meant to
  * change it repeat the default priority of the port.
@@ -4106,6 +4102,10 @@ static u32 mt7530_acl_action(struct mt7530_priv *priv,
 	return ACL_ACT_PORT_FW(rule->fw) | ACL_ACT_PRI_USER(pri);
 }
 
+/* Program @rule, or nothing if it is NULL, into the rule slot @index. The
+ * slot is taken out of use first, so that it never combines the mask of one
+ * rule with the action of another.
+ */
 static int mt7530_acl_write_rule(struct mt7530_priv *priv, unsigned int index,
 				 const struct mt7530_acl_rule *rule)
 {

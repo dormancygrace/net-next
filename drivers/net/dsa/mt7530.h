@@ -954,7 +954,7 @@ struct mt753x_pcs {
  * @min:	Lowest rate in kbit/s
  * @max:	Highest rate in kbit/s
  * @encode:	Register value that enables a limit of the given rate in kbit/s
- * @release_ms:	Time to keep the ingress limit at @max before it is disabled,
+ * @release_ms:	Time to keep a limit at @max before it is disabled,
  *		or 0 to disable it at once
  */
 struct mt7530_rate_ops {

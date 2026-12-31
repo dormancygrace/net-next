@@ -4656,8 +4656,8 @@ static u32 mt753x_rate_limit(u32 rate)
 	       FIELD_PREP(ERLCR_MANT_MASK, 0xf);
 }
 
+/* The ingress limiter is only offered where it has been seen to work. */
 static const struct mt7530_rate_ops mt753x_rate_ops = {
-	.irlcr = MT753X_IRLCR,
 	.min = 32,
 	.max = 0xffff << 5,	/* largest ERLCR_CIR in units of 32 kbit/s */
 	.encode = mt753x_rate_limit,
@@ -4672,6 +4672,12 @@ static u32 mt7531_rate_limit(u32 rate)
 
 static const struct mt7530_rate_ops mt7531_rate_ops = {
 	.irlcr = MT753X_IRLCR,
+	.min = 32,
+	.max = 0xffff << 5,
+	.encode = mt7531_rate_limit,
+};
+
+static const struct mt7530_rate_ops mt7988_rate_ops = {
 	.min = 32,
 	.max = 0xffff << 5,
 	.encode = mt7531_rate_limit,
@@ -4775,7 +4781,6 @@ static int mt7620_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 		regmap_update_bits(priv->regmap, MT7620_GERLCR, EGR_BC_MASK,
 				   EGR_BC_CRC_IPG_PREAMBLE);
 
-		/* An ETS qdisc may be attached below this one. */
 		priv->tbf_handle[port] = qopt->handle;
 
 		return regmap_write(priv->regmap, MT753X_ERLCR_P(port),
@@ -4791,7 +4796,7 @@ static int mt7620_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 		mt753x_rate_limit_off(priv, MT753X_ERLCR_P(port));
 		return 0;
 	case TC_TBF_GRAFT:
-		/* The child is either the ETS qdisc or not offloaded. */
+		/* A child qdisc does not change the limit of the port. */
 		return 0;
 	case TC_TBF_STATS:
 		/* No counters, but mark the qdisc as offloaded in a dump. */
@@ -4810,7 +4815,7 @@ static int mt753x_port_policer_add(struct dsa_switch *ds, int port,
 	const struct mt7530_rate_ops *ops;
 
 	ops = priv->info->rate_ops;
-	if (!ops)
+	if (!ops || !ops->irlcr)
 		return -EOPNOTSUPP;
 
 	if (rate < ops->min || rate > ops->max) {
@@ -4887,7 +4892,7 @@ static void mt753x_port_policer_del(struct dsa_switch *ds, int port)
 	const struct mt7530_rate_ops *ops;
 
 	ops = priv->info->rate_ops;
-	if (ops)
+	if (ops && ops->irlcr)
 		mt753x_rate_limit_off(priv, ops->irlcr + port * 0x100);
 }
 
@@ -5289,7 +5294,7 @@ const struct mt753x_info mt753x_table[] = {
 	[ID_MT7988] = {
 		.id = ID_MT7988,
 		.setup_tc = mt7530_setup_tc,
-		.rate_ops = &mt7531_rate_ops,
+		.rate_ops = &mt7988_rate_ops,
 		.stats_ops = &mt7530_stats_ops,
 		.setup_mdio = mt7530_setup_mdio,
 		.phylink_mac_ops = &mt753x_phylink_mac_ops,

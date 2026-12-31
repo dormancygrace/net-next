@@ -945,7 +945,8 @@ struct mt753x_pcs {
 };
 
 /* struct mt7530_rate_ops - Rate limiters of a port
- * @irlcr:	Ingress rate limit register of port 0
+ * @irlcr:	Ingress rate limit register of port 0, or 0 if the ingress
+ *		limiter is not offered
  * @girlcr:	Global ingress rate limit register with the byte count
  *		to add to a frame, or 0 to leave it alone
  * @min:	Lowest rate in kbit/s

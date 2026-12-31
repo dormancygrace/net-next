@@ -4097,7 +4097,7 @@ static int mt7530_acl_write_rule(struct mt7530_priv *priv, unsigned int index,
 		return ret;
 
 	if (rule) {
-		fw = ACL_ACT_PORT_FW(rule->fw);
+		fw = ACL_ACT_PORT_FW(rule->fw) | ACL_ACT_PRI_USER(rule->pri);
 		for (i = 0; i < rule->num_patterns; i++)
 			mask |= BIT_ULL(rule->patterns[i].index);
 	}
@@ -4508,12 +4508,30 @@ static int mt7530_acl_parse_action(struct flow_rule *fr,
 				   struct mt7530_acl_rule *rule,
 				   struct netlink_ext_ack *extack)
 {
+	const struct flow_action_entry *act;
+
 	if (!flow_offload_has_one_action(&fr->action)) {
 		NL_SET_ERR_MSG_MOD(extack, "Exactly one action is supported");
 		return -EOPNOTSUPP;
 	}
 
-	switch (fr->action.entries[0].id) {
+	act = &fr->action.entries[0];
+
+	switch (act->id) {
+	case FLOW_ACTION_PRIORITY:
+		if (!rule->num_patterns) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "A priority for every frame is not offloaded");
+			return -EOPNOTSUPP;
+		}
+		if (act->priority > FIELD_MAX(ACL_ACT_PRI_USER_MASK)) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "Only priorities 0 to 7 are supported");
+			return -EOPNOTSUPP;
+		}
+		rule->fw = TO_CPU_FW_SYSTEM_DEFAULT;
+		rule->pri = act->priority;
+		break;
 	case FLOW_ACTION_ACCEPT:
 		/* Without match keys this would only turn the lookup on. */
 		if (!rule->num_patterns) {
@@ -4531,7 +4549,7 @@ static int mt7530_acl_parse_action(struct flow_rule *fr,
 		break;
 	default:
 		NL_SET_ERR_MSG_MOD(extack,
-				   "Only the ok, drop and trap actions are supported");
+				   "Only ok, drop, trap and skbedit priority are supported");
 		return -EOPNOTSUPP;
 	}
 

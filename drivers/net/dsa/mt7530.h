@@ -304,6 +304,9 @@ enum mt7530_vlan_egress_attr {
 #define  ERLCR_TBF_MODE_MASK		BIT(7)
 #define  ERLCR_MANT_MASK		GENMASK(6, 0)
 
+/* Ingress rate limit, with the fields of the egress rate limit register */
+#define MT753X_IRLCR_P(x)		(0x1800 + ((x) * 0x100))
+
 #define MT753X_GERLCR			0x10e0
 #define  EGR_BC_MASK			GENMASK(7, 0)
 #define  EGR_BC_CRC			0x4	/* crc */

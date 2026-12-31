@@ -4543,6 +4543,21 @@ static int mt753x_cls_flower_del(struct dsa_switch *ds, int port,
 	return ret;
 }
 
+/* Token bucket setting of a port rate limit register for @rate in kbps */
+static u32 mt753x_rate_limit(u32 rate)
+{
+	/* if rate is greater than 10Mbps tick is 1/32 ms,
+	 * 1ms otherwise
+	 */
+	u32 tick = rate > 10000 ? 2 : 7;
+
+	return FIELD_PREP(ERLCR_CIR_MASK, (rate >> 5)) |
+	       FIELD_PREP(ERLCR_EN_MASK, !!rate) |
+	       FIELD_PREP(ERLCR_EXP_MASK, tick) |
+	       ERLCR_TBF_MODE_MASK |
+	       FIELD_PREP(ERLCR_MANT_MASK, 0xf);
+}
+
 static int mt753x_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 				     struct tc_tbf_qopt_offload *qopt)
 {
@@ -4554,29 +4569,45 @@ static int mt753x_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 	case TC_TBF_REPLACE:
 		rate = div_u64(p->rate.rate_bytes_ps, 1000) << 3; /* kbps */
 		fallthrough;
-	case TC_TBF_DESTROY: {
-		u32 val, tick;
-
+	case TC_TBF_DESTROY:
 		regmap_update_bits(priv->regmap, MT753X_GERLCR, EGR_BC_MASK,
 				   EGR_BC_CRC_IPG_PREAMBLE);
-
-		/* if rate is greater than 10Mbps tick is 1/32 ms,
-		 * 1ms otherwise
-		 */
-		tick = rate > 10000 ? 2 : 7;
-		val = FIELD_PREP(ERLCR_CIR_MASK, (rate >> 5)) |
-		      FIELD_PREP(ERLCR_EN_MASK, !!rate) |
-		      FIELD_PREP(ERLCR_EXP_MASK, tick) |
-		      ERLCR_TBF_MODE_MASK |
-		      FIELD_PREP(ERLCR_MANT_MASK, 0xf);
-		regmap_write(priv->regmap, MT753X_ERLCR_P(port), val);
+		regmap_write(priv->regmap, MT753X_ERLCR_P(port),
+			     mt753x_rate_limit(rate));
 		break;
-	}
 	default:
 		return -EOPNOTSUPP;
 	}
 
 	return 0;
+}
+
+static int mt753x_port_policer_add(struct dsa_switch *ds, int port,
+				   const struct flow_action_police *policer,
+				   struct netlink_ext_ack *extack)
+{
+	u64 rate = div_u64(policer->rate_bytes_ps, 1000) << 3; /* kbps */
+	struct mt7530_priv *priv = ds->priv;
+
+	/* The chips without the egress shaper lack this limiter as well. */
+	if (!priv->info->setup_tc)
+		return -EOPNOTSUPP;
+
+	if (rate < 32 || !FIELD_FIT(ERLCR_CIR_MASK, rate >> 5)) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "Rate must be between 32 kbit/s and 2 Gbit/s");
+		return -EINVAL;
+	}
+
+	return regmap_write(priv->regmap, MT753X_IRLCR_P(port),
+			    mt753x_rate_limit(rate));
+}
+
+static void mt753x_port_policer_del(struct dsa_switch *ds, int port)
+{
+	struct mt7530_priv *priv = ds->priv;
+
+	regmap_write(priv->regmap, MT753X_IRLCR_P(port), 0);
 }
 
 static int mt7530_setup_tc(struct dsa_switch *ds, int port,
@@ -4684,6 +4715,8 @@ static const struct dsa_switch_ops mt7530_switch_ops = {
 	.conduit_state_change	= mt753x_conduit_state_change,
 	.cls_flower_add		= mt753x_cls_flower_add,
 	.cls_flower_del		= mt753x_cls_flower_del,
+	.port_policer_add	= mt753x_port_policer_add,
+	.port_policer_del	= mt753x_port_policer_del,
 	.port_setup_tc		= mt753x_setup_tc,
 	.port_hsr_join		= mt753x_port_hsr_join,
 	.port_hsr_leave		= dsa_port_simple_hsr_leave,

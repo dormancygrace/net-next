@@ -4619,6 +4619,48 @@ static int mt753x_cls_flower_del(struct dsa_switch *ds, int port,
 	return ret;
 }
 
+/* Token bucket setting of a port rate limit register for @rate in kbps */
+static u32 mt753x_rate_limit(u32 rate)
+{
+	/* if rate is greater than 10Mbps tick is 1/32 ms,
+	 * 1ms otherwise
+	 */
+	u32 tick = rate > 10000 ? 2 : 7;
+
+	return FIELD_PREP(ERLCR_CIR_MASK, (rate >> 5)) |
+	       FIELD_PREP(ERLCR_EN_MASK, !!rate) |
+	       FIELD_PREP(ERLCR_EXP_MASK, tick) |
+	       ERLCR_TBF_MODE_MASK |
+	       FIELD_PREP(ERLCR_MANT_MASK, 0xf);
+}
+
+/* The ingress limiter is only offered where it has been seen to work. */
+static const struct mt7530_rate_ops mt753x_rate_ops = {
+	.min = 32,
+	.max = 0xffff << 5,	/* largest ERLCR_CIR in units of 32 kbit/s */
+	.encode = mt753x_rate_limit,
+};
+
+static u32 mt7531_rate_limit(u32 rate)
+{
+	/* MT7531 selects the token bucket with another bit. */
+	return mt753x_rate_limit(rate) ^
+	       (ERLCR_TBF_MODE_MASK | MT7531_ERLCR_TBF_MODE);
+}
+
+static const struct mt7530_rate_ops mt7531_rate_ops = {
+	.irlcr = MT753X_IRLCR,
+	.min = 32,
+	.max = 0xffff << 5,
+	.encode = mt7531_rate_limit,
+};
+
+static const struct mt7530_rate_ops mt7988_rate_ops = {
+	.min = 32,
+	.max = 0xffff << 5,
+	.encode = mt7531_rate_limit,
+};
+
 static int mt753x_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 				     struct tc_tbf_qopt_offload *qopt)
 {
@@ -4630,32 +4672,50 @@ static int mt753x_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 	case TC_TBF_REPLACE:
 		rate = div_u64(p->rate.rate_bytes_ps, 1000) << 3; /* kbps */
 		fallthrough;
-	case TC_TBF_DESTROY: {
-		u32 val, tick;
-
+	case TC_TBF_DESTROY:
 		regmap_update_bits(priv->regmap, MT753X_GERLCR, EGR_BC_MASK,
 				   EGR_BC_CRC_IPG_PREAMBLE);
-
-		/* if rate is greater than 10Mbps tick is 1/32 ms,
-		 * 1ms otherwise
-		 */
-		tick = rate > 10000 ? 2 : 7;
-		val = FIELD_PREP(ERLCR_CIR_MASK, (rate >> 5)) |
-		      FIELD_PREP(ERLCR_EN_MASK, !!rate) |
-		      FIELD_PREP(ERLCR_EXP_MASK, tick) |
-		      ERLCR_TBF_MODE_MASK |
-		      FIELD_PREP(ERLCR_MANT_MASK, 0xf);
-		/* MT7531 selects the token bucket with another bit. */
-		if (priv->id == ID_MT7531 || priv->id == ID_MT7988)
-			val ^= ERLCR_TBF_MODE_MASK | MT7531_ERLCR_TBF_MODE;
-		regmap_write(priv->regmap, MT753X_ERLCR_P(port), val);
+		regmap_write(priv->regmap, MT753X_ERLCR_P(port),
+			     priv->info->rate_ops->encode(rate));
 		break;
-	}
 	default:
 		return -EOPNOTSUPP;
 	}
 
 	return 0;
+}
+
+static int mt753x_port_policer_add(struct dsa_switch *ds, int port,
+				   const struct flow_action_police *policer,
+				   struct netlink_ext_ack *extack)
+{
+	u64 rate = div_u64(policer->rate_bytes_ps, 1000) << 3; /* kbps */
+	struct mt7530_priv *priv = ds->priv;
+	const struct mt7530_rate_ops *ops;
+
+	ops = priv->info->rate_ops;
+	if (!ops || !ops->irlcr)
+		return -EOPNOTSUPP;
+
+	if (rate < ops->min || rate > ops->max) {
+		NL_SET_ERR_MSG_FMT_MOD(extack,
+				       "Rate must be between %u and %u kbit/s",
+				       ops->min, ops->max);
+		return -EINVAL;
+	}
+
+	return regmap_write(priv->regmap, ops->irlcr + port * 0x100,
+			    ops->encode(rate));
+}
+
+static void mt753x_port_policer_del(struct dsa_switch *ds, int port)
+{
+	struct mt7530_priv *priv = ds->priv;
+	const struct mt7530_rate_ops *ops;
+
+	ops = priv->info->rate_ops;
+	if (ops && ops->irlcr)
+		regmap_write(priv->regmap, ops->irlcr + port * 0x100, 0);
 }
 
 static int mt7530_setup_tc(struct dsa_switch *ds, int port,
@@ -4763,6 +4823,8 @@ static const struct dsa_switch_ops mt7530_switch_ops = {
 	.conduit_state_change	= mt753x_conduit_state_change,
 	.cls_flower_add		= mt753x_cls_flower_add,
 	.cls_flower_del		= mt753x_cls_flower_del,
+	.port_policer_add	= mt753x_port_policer_add,
+	.port_policer_del	= mt753x_port_policer_del,
 	.port_setup_tc		= mt753x_setup_tc,
 	.port_hsr_join		= mt753x_port_hsr_join,
 	.port_hsr_leave		= dsa_port_simple_hsr_leave,
@@ -4810,6 +4872,7 @@ const struct mt753x_info mt753x_table[] = {
 	[ID_MT7621] = {
 		.id = ID_MT7621,
 		.setup_tc = mt7530_setup_tc,
+		.rate_ops = &mt753x_rate_ops,
 		.stats_ops = &mt7530_stats_ops,
 		.setup_mdio = mt7530_setup_mdio,
 		.phylink_mac_ops = &mt753x_phylink_mac_ops,
@@ -4832,6 +4895,7 @@ const struct mt753x_info mt753x_table[] = {
 	[ID_MT7530] = {
 		.id = ID_MT7530,
 		.setup_tc = mt7530_setup_tc,
+		.rate_ops = &mt753x_rate_ops,
 		.stats_ops = &mt7530_stats_ops,
 		.setup_mdio = mt7530_setup_mdio,
 		.phylink_mac_ops = &mt753x_phylink_mac_ops,
@@ -4854,6 +4918,7 @@ const struct mt753x_info mt753x_table[] = {
 	[ID_MT7531] = {
 		.id = ID_MT7531,
 		.setup_tc = mt7530_setup_tc,
+		.rate_ops = &mt7531_rate_ops,
 		.stats_ops = &mt7530_stats_ops,
 		.setup_mdio = mt7530_setup_mdio,
 		.phylink_mac_ops = &mt753x_phylink_mac_ops,
@@ -4877,6 +4942,7 @@ const struct mt753x_info mt753x_table[] = {
 	[ID_MT7988] = {
 		.id = ID_MT7988,
 		.setup_tc = mt7530_setup_tc,
+		.rate_ops = &mt7988_rate_ops,
 		.stats_ops = &mt7530_stats_ops,
 		.setup_mdio = mt7530_setup_mdio,
 		.phylink_mac_ops = &mt753x_phylink_mac_ops,
@@ -4899,6 +4965,7 @@ const struct mt753x_info mt753x_table[] = {
 	[ID_EN7581] = {
 		.id = ID_EN7581,
 		.setup_tc = mt7530_setup_tc,
+		.rate_ops = &mt753x_rate_ops,
 		.stats_ops = &mt7530_stats_ops,
 		.setup_mdio = mt7530_setup_mdio,
 		.phylink_mac_ops = &mt753x_phylink_mac_ops,
@@ -4921,6 +4988,7 @@ const struct mt753x_info mt753x_table[] = {
 	[ID_AN7583] = {
 		.id = ID_AN7583,
 		.setup_tc = mt7530_setup_tc,
+		.rate_ops = &mt753x_rate_ops,
 		.stats_ops = &mt7530_stats_ops,
 		.setup_mdio = mt7530_setup_mdio,
 		.phylink_mac_ops = &mt753x_phylink_mac_ops,
@@ -4943,6 +5011,7 @@ const struct mt753x_info mt753x_table[] = {
 	[ID_EN7528] = {
 		.id = ID_EN7528,
 		.setup_tc = mt7530_setup_tc,
+		.rate_ops = &mt753x_rate_ops,
 		.stats_ops = &mt7530_stats_ops,
 		.setup_mdio = mt7530_setup_mdio,
 		.phylink_mac_ops = &mt753x_phylink_mac_ops,

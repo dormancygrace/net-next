@@ -4778,6 +4778,39 @@ static int mt753x_port_policer_add(struct dsa_switch *ds, int port,
 			    ops->encode(rate));
 }
 
+static int mt753x_port_get_default_prio(struct dsa_switch *ds, int port)
+{
+	struct mt7530_priv *priv = ds->priv;
+	u32 val;
+	int ret;
+
+	if (!priv->info->has_port_prio)
+		return 0;
+
+	ret = regmap_read(priv->regmap, MT7530_PPBV1_P(port), &val);
+	if (ret)
+		return ret;
+
+	return FIELD_GET(G0_PORT_PRI_MASK, val);
+}
+
+static int mt753x_port_set_default_prio(struct dsa_switch *ds, int port,
+					u8 prio)
+{
+	struct mt7530_priv *priv = ds->priv;
+
+	if (!priv->info->has_port_prio)
+		return -EOPNOTSUPP;
+
+	if (prio > FIELD_MAX(G0_PORT_PRI_MASK))
+		return -EINVAL;
+
+	/* The priority of the port VLAN is the one of untagged frames. */
+	return regmap_update_bits(priv->regmap, MT7530_PPBV1_P(port),
+				  G0_PORT_PRI_MASK,
+				  FIELD_PREP(G0_PORT_PRI_MASK, prio));
+}
+
 static void mt753x_port_policer_del(struct dsa_switch *ds, int port)
 {
 	struct mt7530_priv *priv = ds->priv;
@@ -4906,6 +4939,8 @@ static const struct dsa_switch_ops mt7530_switch_ops = {
 	.cls_flower_del		= mt753x_cls_flower_del,
 	.port_policer_add	= mt753x_port_policer_add,
 	.port_policer_del	= mt753x_port_policer_del,
+	.port_get_default_prio	= mt753x_port_get_default_prio,
+	.port_set_default_prio	= mt753x_port_set_default_prio,
 	.port_setup_tc		= mt753x_setup_tc,
 	.port_hsr_join		= mt753x_port_hsr_join,
 	.port_hsr_leave		= dsa_port_simple_hsr_leave,
@@ -4943,6 +4978,7 @@ const struct mt753x_info mt753x_table[] = {
 		.reset_name = "esw",
 		.num_mib_counters = ARRAY_SIZE(mt7620_mib),
 		.has_acl = true,
+		.has_port_prio = true,
 		.setup_tc = mt7620_setup_tc,
 		.rate_ops = &mt7620_rate_ops,
 		.vlan_find = mt7620_vlan_find,

@@ -1041,7 +1041,9 @@ struct mt7530_acl_pattern {
  * @prio:	Priority of the filter, lower values are matched first
  * @port:	Ingress port
  * @fw:		Forwarding decision, from enum mt753x_to_cpu_fw
- * @pri:	User priority given to the frame
+ * @pri:	User priority given to the frame, if @set_pri
+ * @set_pri:	The filter sets the priority; otherwise the frame keeps the
+ *		default priority of the port
  * @num_patterns: Number of entries used in @patterns
  * @patterns:	Frame words that must all match
  */
@@ -1051,6 +1053,7 @@ struct mt7530_acl_rule {
 	u8 port;
 	u8 fw;
 	u8 pri;
+	bool set_pri;
 	u8 num_patterns;
 	struct mt7530_acl_pattern patterns[MT7530_ACL_RULE_PATTERNS];
 };

@@ -2604,15 +2604,13 @@ static int mt753x_port_mirror_add(struct dsa_switch *ds, int port,
 	val |= MT753X_MIRROR_PORT_SET(priv->id, mirror->to_local_port);
 	regmap_write(priv->regmap, MT753X_MIRROR_REG(priv->id), val);
 
-	regmap_read(priv->regmap, MT7530_PCR_P(port), &val);
 	if (ingress) {
-		val |= PORT_RX_MIR;
+		regmap_set_bits(priv->regmap, MT7530_PCR_P(port), PORT_RX_MIR);
 		priv->mirror_rx |= BIT(port);
 	} else {
-		val |= PORT_TX_MIR;
+		regmap_set_bits(priv->regmap, MT7530_PCR_P(port), PORT_TX_MIR);
 		priv->mirror_tx |= BIT(port);
 	}
-	regmap_write(priv->regmap, MT7530_PCR_P(port), val);
 
 	return 0;
 }
@@ -2623,15 +2621,15 @@ static void mt753x_port_mirror_del(struct dsa_switch *ds, int port,
 	struct mt7530_priv *priv = ds->priv;
 	u32 val;
 
-	regmap_read(priv->regmap, MT7530_PCR_P(port), &val);
 	if (mirror->ingress) {
-		val &= ~PORT_RX_MIR;
+		regmap_clear_bits(priv->regmap, MT7530_PCR_P(port),
+				  PORT_RX_MIR);
 		priv->mirror_rx &= ~BIT(port);
 	} else {
-		val &= ~PORT_TX_MIR;
+		regmap_clear_bits(priv->regmap, MT7530_PCR_P(port),
+				  PORT_TX_MIR);
 		priv->mirror_tx &= ~BIT(port);
 	}
-	regmap_write(priv->regmap, MT7530_PCR_P(port), val);
 
 	if (!priv->mirror_rx && !priv->mirror_tx) {
 		regmap_read(priv->regmap, MT753X_MIRROR_REG(priv->id), &val);

@@ -4905,12 +4905,170 @@ static void mt753x_port_policer_del(struct dsa_switch *ds, int port)
 		mt753x_rate_limit_off(priv, ops->irlcr + port * 0x100);
 }
 
+static void mt7620_ets_clear(struct mt7530_priv *priv, int port)
+{
+	int q;
+
+	for (q = 0; q < MT7620_NUM_QUEUES; q++) {
+		regmap_write(priv->regmap, MT7620_MMSCR0(port, q), 0);
+		regmap_write(priv->regmap, MT7620_MMSCR1(port, q), 0);
+	}
+}
+
+static void mt7620_ets_write_queue_map(struct mt7530_priv *priv, const u8 *map)
+{
+	int prio;
+
+	for (prio = 0; prio < IEEE_8021Q_MAX_PRIORITIES; prio++)
+		regmap_update_bits(priv->regmap, MT7620_PEM(prio),
+				   PEM_QUE_LAN_MASK(prio),
+				   field_prep(PEM_QUE_LAN_MASK(prio),
+					      map[prio]));
+}
+
+static void mt7620_ets_read_queue_map(struct mt7530_priv *priv, u8 *map)
+{
+	int prio;
+	u32 val;
+
+	for (prio = 0; prio < IEEE_8021Q_MAX_PRIORITIES; prio++) {
+		regmap_read(priv->regmap, MT7620_PEM(prio), &val);
+		map[prio] = field_get(PEM_QUE_LAN_MASK(prio), val);
+	}
+}
+
+static int mt7620_ets_replace(struct mt7530_priv *priv, int port,
+			      struct tc_ets_qopt_offload_replace_params *p)
+{
+	u8 queue[IEEE_8021Q_MAX_PRIORITIES];
+	unsigned int max_quantum = 0;
+	unsigned int band;
+	int prio, q;
+
+	if (p->bands > MT7620_NUM_QUEUES)
+		return -EOPNOTSUPP;
+
+	/* Band 0 is the most important one and the highest queue is. */
+	for (prio = 0; prio < IEEE_8021Q_MAX_PRIORITIES; prio++) {
+		if (p->priomap[prio] >= p->bands)
+			return -EINVAL;
+		queue[prio] = MT7620_NUM_QUEUES - 1 - p->priomap[prio];
+	}
+
+	/* The switch has one map from priority to queue for all the ports. */
+	if (priv->ets_ports & ~BIT(port)) {
+		if (memcmp(queue, priv->ets_queue, sizeof(queue)))
+			return -EBUSY;
+	} else {
+		if (!priv->ets_ports)
+			mt7620_ets_read_queue_map(priv, priv->ets_saved_queue);
+		memcpy(priv->ets_queue, queue, sizeof(queue));
+		mt7620_ets_write_queue_map(priv, queue);
+	}
+
+	for (band = 0; band < p->bands; band++)
+		max_quantum = max(max_quantum, p->quanta[band]);
+
+	for (q = 0; q < MT7620_NUM_QUEUES; q++) {
+		u32 weight, val = 0;
+
+		band = MT7620_NUM_QUEUES - 1 - q;
+		if (band < p->bands && !p->quanta[band]) {
+			val = MMSCR1_MAX_SP;
+		} else if (band < p->bands) {
+			/* Weights 1 to 16, the field holds one less. */
+			weight = DIV_ROUND_CLOSEST(p->quanta[band] * 16,
+						   max_quantum);
+			val = FIELD_PREP(MMSCR1_MAX_WEIGHT_MASK,
+					 max(weight, 1U) - 1);
+		}
+
+		regmap_write(priv->regmap, MT7620_MMSCR0(port, q),
+			     MMSCR0_MIN_RATE_EN);
+		regmap_write(priv->regmap, MT7620_MMSCR1(port, q), val);
+	}
+
+	priv->ets_ports |= BIT(port);
+
+	return 0;
+}
+
+static void mt7620_ets_destroy(struct mt7530_priv *priv, int port)
+{
+	if (!(priv->ets_ports & BIT(port)))
+		return;
+
+	mt7620_ets_clear(priv, port);
+
+	priv->ets_ports &= ~BIT(port);
+	if (!priv->ets_ports)
+		mt7620_ets_write_queue_map(priv, priv->ets_saved_queue);
+}
+
+static int mt7620_tc_setup_qdisc_ets(struct dsa_switch *ds, int port,
+				     struct tc_ets_qopt_offload *qopt)
+{
+	struct mt7530_priv *priv = ds->priv;
+	int ret = 0;
+
+	mutex_lock(&priv->reg_mutex);
+
+	switch (qopt->command) {
+	case TC_ETS_REPLACE:
+		/* At the root, or below the TBF qdisc that limits the port.
+		 * The removal is not checked: the TBF qdisc is gone by the
+		 * time its child is destroyed along with it.
+		 */
+		if (qopt->parent != TC_H_ROOT &&
+		    (!priv->ports[port].tbf_handle ||
+		     TC_H_MAJ(qopt->parent) != priv->ports[port].tbf_handle)) {
+			ret = -EOPNOTSUPP;
+			break;
+		}
+
+		ret = mt7620_ets_replace(priv, port, &qopt->replace_params);
+		if (!ret) {
+			priv->ets_handle[port] = qopt->handle;
+		} else if (qopt->handle == priv->ets_handle[port]) {
+			/* The qdisc goes on in software, without what an
+			 * earlier configuration of it has programmed.
+			 */
+			priv->ets_handle[port] = 0;
+			mt7620_ets_destroy(priv, port);
+		}
+		break;
+	case TC_ETS_DESTROY:
+		if (qopt->handle != priv->ets_handle[port])
+			break;
+		priv->ets_handle[port] = 0;
+		mt7620_ets_destroy(priv, port);
+		break;
+	case TC_ETS_STATS:
+		/* There are no counters to report. Succeeding is what marks
+		 * the qdisc as offloaded in a dump, and a refused qdisc
+		 * keeps working in software without any other sign.
+		 */
+		if (qopt->handle != priv->ets_handle[port])
+			ret = -EOPNOTSUPP;
+		break;
+	default:
+		ret = -EOPNOTSUPP;
+		break;
+	}
+
+	mutex_unlock(&priv->reg_mutex);
+
+	return ret;
+}
+
 static int mt7620_setup_tc(struct dsa_switch *ds, int port,
 			   enum tc_setup_type type, void *type_data)
 {
 	switch (type) {
 	case TC_SETUP_QDISC_TBF:
 		return mt7620_tc_setup_qdisc_tbf(ds, port, type_data);
+	case TC_SETUP_QDISC_ETS:
+		return mt7620_tc_setup_qdisc_ets(ds, port, type_data);
 	default:
 		return -EOPNOTSUPP;
 	}

@@ -420,6 +420,7 @@ enum mt7530_vlan_port_acc_frm {
 #define  G0_PORT_VID_MASK		GENMASK(11, 0)
 #define  G0_PORT_VID(x)			FIELD_PREP(G0_PORT_VID_MASK, x)
 #define  G0_PORT_VID_DEF		G0_PORT_VID(0)
+#define  G0_PORT_PRI_MASK		GENMASK(15, 13)
 
 /* Register for port MAC control register */
 #define MT753X_PMCR_P(x)		(0x3000 + ((x) * 0x100))
@@ -966,6 +967,8 @@ struct mt7530_rate_ops {
  * @pcs_ops:		Holding the pointer to the MAC PCS operations structure
  * @setup_tc:		Optional hardware traffic control operations
  * @has_acl:		The ACL tables follow the MT7530 layout and are usable
+ * @has_port_prio:	The priority of the port VLAN is known to select the queue
+ *			of untagged frames
  * @rate_ops:		Port rate limiters, or NULL if there are none
  * @vlan_find:		Find a mapping or an unused slot for a new VID
  * @vlan_map:		Program a VID or retire a slot after its last user
@@ -994,6 +997,7 @@ struct mt753x_info {
 	const char *reset_name;
 	unsigned int num_mib_counters;
 	bool has_acl;
+	bool has_port_prio;
 	const struct mt7530_rate_ops *rate_ops;
 
 	const struct mt7530_stats_ops *stats_ops;
@@ -1041,7 +1045,9 @@ struct mt7530_acl_pattern {
  * @prio:	Priority of the filter, lower values are matched first
  * @port:	Ingress port
  * @fw:		Forwarding decision, from enum mt753x_to_cpu_fw
- * @pri:	User priority given to the frame
+ * @pri:	User priority given to the frame, if @set_pri
+ * @set_pri:	The filter sets the priority; otherwise the frame keeps the
+ *		default priority of the port
  * @num_patterns: Number of entries used in @patterns
  * @patterns:	Frame words that must all match
  */
@@ -1051,6 +1057,7 @@ struct mt7530_acl_rule {
 	u8 port;
 	u8 fw;
 	u8 pri;
+	bool set_pri;
 	u8 num_patterns;
 	struct mt7530_acl_pattern patterns[MT7530_ACL_RULE_PATTERNS];
 };

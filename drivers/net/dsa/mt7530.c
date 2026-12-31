@@ -4720,6 +4720,7 @@ const struct mt753x_info mt753x_table[] = {
 		.cpu_vlan_egress = MT7530_VLAN_EGRESS_TAG,
 		.reset_name = "esw",
 		.num_mib_counters = ARRAY_SIZE(mt7620_mib),
+		.has_acl = true,
 		.vlan_find = mt7620_vlan_find,
 		.vlan_map = mt7620_vlan_map,
 		.sw_setup = mt7620_setup,

@@ -4759,8 +4759,17 @@ static int mt7620_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 	switch (qopt->command) {
 	case TC_TBF_REPLACE:
 		rate = div_u64(p->rate.rate_bytes_ps, 1000) << 3; /* kbps */
-		if (rate < mt7620_rate_ops.min || rate > mt7620_rate_ops.max)
+		if (rate < mt7620_rate_ops.min || rate > mt7620_rate_ops.max) {
+			/* The qdisc goes on in software, without the limit
+			 * that an earlier configuration of it has set.
+			 */
+			if (qopt->handle == priv->tbf_handle[port]) {
+				priv->tbf_handle[port] = 0;
+				mt753x_rate_limit_off(priv,
+						      MT753X_ERLCR_P(port));
+			}
 			return -EOPNOTSUPP;
+		}
 
 		/* Count the preamble and the gap as the other chips do. */
 		regmap_update_bits(priv->regmap, MT7620_GERLCR, EGR_BC_MASK,
@@ -4778,6 +4787,9 @@ static int mt7620_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 	case TC_TBF_GRAFT:
 		/* The child is either the ETS qdisc or not offloaded. */
 		return 0;
+	case TC_TBF_STATS:
+		/* No counters, but mark the qdisc as offloaded in a dump. */
+		return qopt->handle == priv->tbf_handle[port] ? 0 : -EOPNOTSUPP;
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -4995,9 +5007,29 @@ static int mt7620_tc_setup_qdisc_ets(struct dsa_switch *ds, int port,
 		}
 
 		ret = mt7620_ets_replace(priv, port, &qopt->replace_params);
+		if (!ret) {
+			priv->ets_handle[port] = qopt->handle;
+		} else if (qopt->handle == priv->ets_handle[port]) {
+			/* The qdisc goes on in software, without what an
+			 * earlier configuration of it has programmed.
+			 */
+			priv->ets_handle[port] = 0;
+			mt7620_ets_destroy(priv, port);
+		}
 		break;
 	case TC_ETS_DESTROY:
+		if (qopt->handle != priv->ets_handle[port])
+			break;
+		priv->ets_handle[port] = 0;
 		mt7620_ets_destroy(priv, port);
+		break;
+	case TC_ETS_STATS:
+		/* There are no counters to report. Succeeding is what marks
+		 * the qdisc as offloaded in a dump, and a refused qdisc
+		 * keeps working in software without any other sign.
+		 */
+		if (qopt->handle != priv->ets_handle[port])
+			ret = -EOPNOTSUPP;
 		break;
 	default:
 		ret = -EOPNOTSUPP;

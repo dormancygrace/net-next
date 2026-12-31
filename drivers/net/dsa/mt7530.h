@@ -1124,6 +1124,7 @@ struct mt7530_acl {
  * @sysc:		System controller containing the integrated switch mode
  * @acl:		Offloaded flower filters and the table entries they use
  * @tbf_handle:	Handle of the offloaded root TBF qdisc of each port, or 0
+ * @ets_handle:	Handle of the offloaded ETS qdisc of each port, or 0
  * @ets_ports:	Ports with an offloaded ETS qdisc
  * @ets_queue:	Egress queue of each user priority while @ets_ports is not
  *		empty; the map is shared by all the ports
@@ -1163,6 +1164,7 @@ struct mt7530_priv {
 	struct regmap *sysc;
 	struct mt7530_acl acl;
 	u32 tbf_handle[MT7530_NUM_PORTS];
+	u32 ets_handle[MT7530_NUM_PORTS];
 	u8 ets_ports;
 	u8 ets_queue[IEEE_8021Q_MAX_PRIORITIES];
 	u8 ets_saved_queue[IEEE_8021Q_MAX_PRIORITIES];

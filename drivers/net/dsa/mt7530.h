@@ -333,6 +333,11 @@ enum mt7530_stp_state {
 #define  PORT_ACL_EN			BIT(10)
 #define  PORT_TX_MIR			BIT(9)
 #define  PORT_RX_MIR			BIT(8)
+/* Forwarding of the frames that hit no ACL rule on a port with ACL_EN, from
+ * enum mt753x_to_cpu_fw
+ */
+#define  ACL_MIS_PORT_FW_MASK		GENMASK(6, 4)
+#define  ACL_MIS_PORT_FW(x)		FIELD_PREP(ACL_MIS_PORT_FW_MASK, x)
 #define  PCR_PORT_VLAN_MASK		GENMASK(1, 0)
 
 enum mt7530_port_mode {
@@ -1013,12 +1018,15 @@ struct mt7530_acl_rule {
  * @num_rules:	Number of entries used in @rules
  * @patterns:	Pattern table entries in use
  * @port_rules:	Number of filters per ingress port
+ * @port_default: Filter without match keys per ingress port, for the frames
+ *		that no other filter of the port matches
  */
 struct mt7530_acl {
 	struct mt7530_acl_rule *rules[MT7530_ACL_NUM_RULES];
 	unsigned int num_rules;
 	DECLARE_BITMAP(patterns, MT7530_ACL_NUM_PATTERNS);
 	u8 port_rules[MT7530_NUM_PORTS];
+	struct mt7530_acl_rule *port_default[MT7530_NUM_PORTS];
 };
 
 /* struct mt7530_priv -	This is the main data structure for holding the state

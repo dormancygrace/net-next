@@ -3935,6 +3935,7 @@ static void
 mt753x_teardown(struct dsa_switch *ds)
 {
 	struct mt7530_priv *priv = ds->priv;
+	int i;
 
 	if (priv->id == ID_MT7620)
 		hrtimer_cancel(&priv->mib_timer);
@@ -3946,6 +3947,10 @@ mt753x_teardown(struct dsa_switch *ds)
 	/* The filters are gone with the user ports, unless setup failed. */
 	while (priv->acl.num_rules)
 		kfree(priv->acl.rules[--priv->acl.num_rules]);
+	for (i = 0; i < MT7530_NUM_PORTS; i++) {
+		kfree(priv->acl.port_default[i]);
+		priv->acl.port_default[i] = NULL;
+	}
 }
 
 static bool mt753x_support_eee(struct dsa_switch *ds, int port)
@@ -4119,6 +4124,23 @@ static void mt7530_acl_free_patterns(struct mt7530_priv *priv,
 	}
 }
 
+/* Let the port look frames up in the ACL while it has filters, and apply the
+ * filter without match keys to the frames that hit no rule.
+ */
+static int mt7530_acl_port_sync(struct mt7530_priv *priv, int port)
+{
+	struct mt7530_acl_rule *def = priv->acl.port_default[port];
+	u32 val = 0;
+
+	if (def)
+		val = PORT_ACL_EN | ACL_MIS_PORT_FW(def->fw);
+	else if (priv->acl.port_rules[port])
+		val = PORT_ACL_EN;
+
+	return regmap_update_bits(priv->regmap, MT7530_PCR_P(port),
+				  PORT_ACL_EN | ACL_MIS_PORT_FW_MASK, val);
+}
+
 /* Move the rules from @pos on one slot up. Each rule is copied to the slot
  * above it before its own slot is reused, so no frame misses its rule.
  */
@@ -4153,10 +4175,43 @@ static int mt7530_acl_add(struct mt7530_priv *priv,
 			  struct netlink_ext_ack *extack)
 {
 	struct mt7530_acl *acl = &priv->acl;
+	struct mt7530_acl_rule *def;
 	unsigned int pos, i;
 	int ret;
 
+	def = acl->port_default[rule->port];
+
 	lockdep_assert_held(&priv->reg_mutex);
+
+	if (!rule->num_patterns) {
+		if (def) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "The port has a filter without match keys already");
+			return -EEXIST;
+		}
+
+		for (i = 0; i < acl->num_rules; i++) {
+			if (acl->rules[i]->port == rule->port &&
+			    acl->rules[i]->prio >= rule->prio) {
+				NL_SET_ERR_MSG_MOD(extack,
+						   "A filter without match keys must come last on its port");
+				return -EOPNOTSUPP;
+			}
+		}
+
+		acl->port_default[rule->port] = rule;
+		ret = mt7530_acl_port_sync(priv, rule->port);
+		if (ret)
+			acl->port_default[rule->port] = NULL;
+
+		return ret;
+	}
+
+	if (def && rule->prio >= def->prio) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "A filter cannot follow the one without match keys");
+		return -EOPNOTSUPP;
+	}
 
 	if (acl->num_rules == MT7530_ACL_NUM_RULES) {
 		NL_SET_ERR_MSG_MOD(extack, "ACL rule table is full");
@@ -4200,14 +4255,12 @@ static int mt7530_acl_add(struct mt7530_priv *priv,
 	acl->rules[pos] = rule;
 	acl->num_rules++;
 
-	if (!acl->port_rules[rule->port]++) {
-		ret = regmap_set_bits(priv->regmap, MT7530_PCR_P(rule->port),
-				      PORT_ACL_EN);
-		if (ret) {
-			acl->port_rules[rule->port]--;
-			acl->num_rules--;
-			goto err_close_slot;
-		}
+	acl->port_rules[rule->port]++;
+	ret = mt7530_acl_port_sync(priv, rule->port);
+	if (ret) {
+		acl->port_rules[rule->port]--;
+		acl->num_rules--;
+		goto err_close_slot;
 	}
 
 	return 0;
@@ -4237,6 +4290,14 @@ static int mt7530_acl_del(struct mt7530_priv *priv, int port,
 
 	lockdep_assert_held(&priv->reg_mutex);
 
+	rule = acl->port_default[port];
+	if (rule && rule->cookie == cookie) {
+		acl->port_default[port] = NULL;
+		kfree(rule);
+
+		return mt7530_acl_port_sync(priv, port);
+	}
+
 	for (pos = 0; pos < acl->num_rules; pos++)
 		if (acl->rules[pos]->cookie == cookie &&
 		    acl->rules[pos]->port == port)
@@ -4247,9 +4308,8 @@ static int mt7530_acl_del(struct mt7530_priv *priv, int port,
 
 	rule = acl->rules[pos];
 
-	if (!--acl->port_rules[port])
-		ret = regmap_clear_bits(priv->regmap, MT7530_PCR_P(port),
-					PORT_ACL_EN);
+	acl->port_rules[port]--;
+	ret = mt7530_acl_port_sync(priv, port);
 
 	/* Overwriting the slot removes the rule. The rules behind it move
 	 * one slot down, each staying in its old slot until the copy works.
@@ -4441,12 +4501,6 @@ static int mt7530_acl_parse_match(struct flow_rule *fr,
 				 ntohs(match.key->dst), ntohs(match.mask->dst));
 	}
 
-	if (!rule->num_patterns) {
-		NL_SET_ERR_MSG_MOD(extack,
-				   "A filter that matches every frame cannot be offloaded");
-		return -EOPNOTSUPP;
-	}
-
 	return 0;
 }
 
@@ -4460,6 +4514,15 @@ static int mt7530_acl_parse_action(struct flow_rule *fr,
 	}
 
 	switch (fr->action.entries[0].id) {
+	case FLOW_ACTION_ACCEPT:
+		/* Without match keys this would only turn the lookup on. */
+		if (!rule->num_patterns) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "A filter that accepts every frame is not offloaded");
+			return -EOPNOTSUPP;
+		}
+		rule->fw = TO_CPU_FW_SYSTEM_DEFAULT;
+		break;
 	case FLOW_ACTION_DROP:
 		rule->fw = TO_CPU_FW_DROP;
 		break;
@@ -4468,7 +4531,7 @@ static int mt7530_acl_parse_action(struct flow_rule *fr,
 		break;
 	default:
 		NL_SET_ERR_MSG_MOD(extack,
-				   "Only the drop and trap actions are supported");
+				   "Only the ok, drop and trap actions are supported");
 		return -EOPNOTSUPP;
 	}
 

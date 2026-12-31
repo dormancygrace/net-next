@@ -7,6 +7,7 @@
 #define __MT7530_H
 
 #include <linux/bitfield.h>
+#include <linux/dcbnl.h>
 #include <linux/hrtimer.h>
 
 #define MT7530_NUM_PORTS		7
@@ -324,6 +325,23 @@ enum mt7530_vlan_egress_attr {
 #define MT7620_RATE_MANT_MAX		100
 #define MT7620_RATE_EXP_MAX		4
 #define MT7620_RATE_RELEASE_MS		10
+
+/* Egress queue scheduler of MT7620. A queue is served in two stages, up to
+ * its minimum rate and above it. A queue without a minimum rate is served
+ * ahead of all the queues that have one, and the weights and the strict
+ * priority of the second stage only apply to queues that have one.
+ */
+#define MT7620_NUM_QUEUES		4
+#define MT7620_MMSCR0(p, q)		(0x1000 + (p) * 0x100 + (q) * 8)
+#define  MMSCR0_MIN_RATE_EN		BIT(15)
+#define MT7620_MMSCR1(p, q)		(0x1004 + (p) * 0x100 + (q) * 8)
+#define  MMSCR1_MAX_SP			BIT(31)
+#define  MMSCR1_MAX_WEIGHT_MASK		GENMASK(27, 24)
+
+/* Egress queue of a user priority; two priorities per register */
+#define MT7620_PEM(prio)		(0x48 + ((prio) / 2) * 4)
+#define  PEM_QUE_LAN_MASK(prio)		((prio) % 2 ? GENMASK(23, 22) : \
+					 GENMASK(7, 6))
 
 #define MT753X_GERLCR			0x10e0
 #define MT7620_GERLCR			0x1f80
@@ -1107,6 +1125,11 @@ struct mt7530_acl {
  * @sysc:		System controller containing the integrated switch mode
  * @acl:		Offloaded flower filters and the table entries they use
  * @tbf_handle:	Handle of the offloaded root TBF qdisc of each port, or 0
+ * @ets_handle:	Handle of the offloaded ETS qdisc of each port, or 0
+ * @ets_ports:	Ports with an offloaded ETS qdisc
+ * @ets_queue:	Egress queue of each user priority while @ets_ports is not
+ *		empty; the map is shared by all the ports
+ * @ets_saved_queue: The map to restore when @ets_ports becomes empty
  */
 struct mt7530_priv {
 	struct device		*dev;
@@ -1142,6 +1165,10 @@ struct mt7530_priv {
 	struct regmap *sysc;
 	struct mt7530_acl acl;
 	u32 tbf_handle[MT7530_NUM_PORTS];
+	u32 ets_handle[MT7530_NUM_PORTS];
+	u8 ets_ports;
+	u8 ets_queue[IEEE_8021Q_MAX_PRIORITIES];
+	u8 ets_saved_queue[IEEE_8021Q_MAX_PRIORITIES];
 };
 
 struct mt7530_hw_vlan_entry {

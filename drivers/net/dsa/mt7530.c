@@ -4623,6 +4623,18 @@ static const struct mt7530_rate_ops mt753x_rate_ops = {
 	.encode = mt753x_rate_limit,
 };
 
+static u32 mt7531_rate_limit(u32 rate)
+{
+	return mt753x_rate_limit(rate) | MT7531_ERLCR_TBF_MODE;
+}
+
+static const struct mt7530_rate_ops mt7531_rate_ops = {
+	.irlcr = MT753X_IRLCR,
+	.min = 32,
+	.max = 0xffff << 5,
+	.encode = mt7531_rate_limit,
+};
+
 /* MT7620 has no token bucket mode. The rate is rounded down to what a
  * mantissa of up to 100 can express.
  */
@@ -4663,7 +4675,7 @@ static int mt753x_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 		regmap_update_bits(priv->regmap, MT753X_GERLCR, EGR_BC_MASK,
 				   EGR_BC_CRC_IPG_PREAMBLE);
 		regmap_write(priv->regmap, MT753X_ERLCR_P(port),
-			     mt753x_rate_limit(rate));
+			     priv->info->rate_ops->encode(rate));
 		break;
 	default:
 		return -EOPNOTSUPP;
@@ -4684,6 +4696,10 @@ static int mt7620_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 		rate = div_u64(p->rate.rate_bytes_ps, 1000) << 3; /* kbps */
 		if (rate < mt7620_rate_ops.min || rate > mt7620_rate_ops.max)
 			return -EOPNOTSUPP;
+
+		/* Count the preamble and the gap as the other chips do. */
+		regmap_update_bits(priv->regmap, MT7620_GERLCR, EGR_BC_MASK,
+				   EGR_BC_CRC_IPG_PREAMBLE);
 
 		return regmap_write(priv->regmap, MT753X_ERLCR_P(port),
 				    mt7620_rate_limit(rate));
@@ -4939,7 +4955,7 @@ const struct mt753x_info mt753x_table[] = {
 	[ID_MT7531] = {
 		.id = ID_MT7531,
 		.setup_tc = mt7530_setup_tc,
-		.rate_ops = &mt753x_rate_ops,
+		.rate_ops = &mt7531_rate_ops,
 		.stats_ops = &mt7530_stats_ops,
 		.setup_mdio = mt7530_setup_mdio,
 		.phylink_mac_ops = &mt753x_phylink_mac_ops,
@@ -4963,7 +4979,7 @@ const struct mt753x_info mt753x_table[] = {
 	[ID_MT7988] = {
 		.id = ID_MT7988,
 		.setup_tc = mt7530_setup_tc,
-		.rate_ops = &mt753x_rate_ops,
+		.rate_ops = &mt7531_rate_ops,
 		.stats_ops = &mt7530_stats_ops,
 		.setup_mdio = mt7530_setup_mdio,
 		.phylink_mac_ops = &mt753x_phylink_mac_ops,

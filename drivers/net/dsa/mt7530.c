@@ -4661,6 +4661,7 @@ static const struct mt7530_rate_ops mt7620_rate_ops = {
 	.min = 1,
 	.max = 1000000,
 	.encode = mt7620_rate_limit,
+	.release_ms = MT7620_RATE_RELEASE_MS,
 };
 
 static int mt753x_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
@@ -4744,10 +4745,26 @@ static int mt753x_port_policer_add(struct dsa_switch *ds, int port,
 static void mt753x_port_policer_del(struct dsa_switch *ds, int port)
 {
 	struct mt7530_priv *priv = ds->priv;
+	const struct mt7530_rate_ops *ops;
+	u32 reg;
 
-	if (priv->info->rate_ops)
-		regmap_write(priv->regmap,
-			     priv->info->rate_ops->irlcr + port * 0x100, 0);
+	ops = priv->info->rate_ops;
+	if (!ops)
+		return;
+
+	reg = ops->irlcr + port * 0x100;
+
+	/* With flow control the MT7620 limiter holds the link partner off
+	 * with pause frames instead of dropping. Disabled while it does so,
+	 * it keeps pausing and the port receives nothing more. Let it go
+	 * idle at the highest rate first.
+	 */
+	if (ops->release_ms) {
+		regmap_write(priv->regmap, reg, ops->encode(ops->max));
+		msleep(ops->release_ms);
+	}
+
+	regmap_write(priv->regmap, reg, 0);
 }
 
 static int mt7620_setup_tc(struct dsa_switch *ds, int port,

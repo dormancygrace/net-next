@@ -321,6 +321,7 @@ enum mt7530_vlan_egress_attr {
  */
 #define MT7620_RATE_MANT_MAX		100
 #define MT7620_RATE_EXP_MAX		4
+#define MT7620_RATE_RELEASE_MS		100
 
 #define MT753X_GERLCR			0x10e0
 #define MT7620_GERLCR			0x1f80
@@ -929,6 +930,8 @@ struct mt753x_pcs {
  * @min:	Lowest rate in kbit/s
  * @max:	Highest rate in kbit/s
  * @encode:	Register value that enables a limit of the given rate in kbit/s
+ * @release_ms:	Time to keep the ingress limit at @max before it is disabled,
+ *		or 0 to disable it at once
  */
 struct mt7530_rate_ops {
 	u32 irlcr;
@@ -936,6 +939,7 @@ struct mt7530_rate_ops {
 	u32 min;
 	u32 max;
 	u32 (*encode)(u32 rate);
+	unsigned int release_ms;
 };
 
 /* struct mt753x_info -	This is the main data structure for holding the specific

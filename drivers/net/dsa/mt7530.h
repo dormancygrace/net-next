@@ -321,7 +321,7 @@ enum mt7530_vlan_egress_attr {
  */
 #define MT7620_RATE_MANT_MAX		100
 #define MT7620_RATE_EXP_MAX		4
-#define MT7620_RATE_RELEASE_MS		100
+#define MT7620_RATE_RELEASE_MS		10
 
 #define MT753X_GERLCR			0x10e0
 #define MT7620_GERLCR			0x1f80

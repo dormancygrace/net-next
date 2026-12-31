@@ -4761,7 +4761,7 @@ static void mt753x_port_policer_del(struct dsa_switch *ds, int port)
 	 */
 	if (ops->release_ms) {
 		regmap_write(priv->regmap, reg, ops->encode(ops->max));
-		msleep(ops->release_ms);
+		fsleep(ops->release_ms * USEC_PER_MSEC);
 	}
 
 	regmap_write(priv->regmap, reg, 0);

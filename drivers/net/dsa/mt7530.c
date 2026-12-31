@@ -4625,7 +4625,9 @@ static const struct mt7530_rate_ops mt753x_rate_ops = {
 
 static u32 mt7531_rate_limit(u32 rate)
 {
-	return mt753x_rate_limit(rate) | MT7531_ERLCR_TBF_MODE;
+	/* MT7531 selects the token bucket with another bit. */
+	return mt753x_rate_limit(rate) ^
+	       (ERLCR_TBF_MODE_MASK | MT7531_ERLCR_TBF_MODE);
 }
 
 static const struct mt7530_rate_ops mt7531_rate_ops = {
@@ -4655,6 +4657,7 @@ static u32 mt7620_rate_limit(u32 rate)
 
 static const struct mt7530_rate_ops mt7620_rate_ops = {
 	.irlcr = MT7620_IRLCR,
+	.girlcr = MT7620_GIRLCR,
 	.min = 1,
 	.max = 1000000,
 	.encode = mt7620_rate_limit,
@@ -4728,6 +4731,11 @@ static int mt753x_port_policer_add(struct dsa_switch *ds, int port,
 				       ops->min, ops->max);
 		return -EINVAL;
 	}
+
+	/* Count the preamble and the gap as the egress limit does. */
+	if (ops->girlcr)
+		regmap_update_bits(priv->regmap, ops->girlcr, EGR_BC_MASK,
+				   EGR_BC_CRC_IPG_PREAMBLE);
 
 	return regmap_write(priv->regmap, ops->irlcr + port * 0x100,
 			    ops->encode(rate));

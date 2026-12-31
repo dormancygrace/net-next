@@ -324,6 +324,7 @@ enum mt7530_vlan_egress_attr {
 
 #define MT753X_GERLCR			0x10e0
 #define MT7620_GERLCR			0x1f80
+#define MT7620_GIRLCR			0x1ff0
 #define  EGR_BC_MASK			GENMASK(7, 0)
 #define  EGR_BC_CRC			0x4	/* crc */
 #define  EGR_BC_CRC_IPG_PREAMBLE	0x18	/* crc + ipg + preamble */
@@ -923,12 +924,15 @@ struct mt753x_pcs {
 
 /* struct mt7530_rate_ops - Rate limiters of a port
  * @irlcr:	Ingress rate limit register of port 0
+ * @girlcr:	Global ingress rate limit register with the byte count
+ *		to add to a frame, or 0 to leave it alone
  * @min:	Lowest rate in kbit/s
  * @max:	Highest rate in kbit/s
  * @encode:	Register value that enables a limit of the given rate in kbit/s
  */
 struct mt7530_rate_ops {
 	u32 irlcr;
+	u32 girlcr;
 	u32 min;
 	u32 max;
 	u32 (*encode)(u32 rate);

@@ -4979,16 +4979,21 @@ static int mt7620_tc_setup_qdisc_ets(struct dsa_switch *ds, int port,
 	struct mt7530_priv *priv = ds->priv;
 	int ret = 0;
 
-	/* At the root, or below the TBF qdisc that limits the port */
-	if (qopt->parent != TC_H_ROOT &&
-	    (!priv->tbf_handle[port] ||
-	     TC_H_MAJ(qopt->parent) != priv->tbf_handle[port]))
-		return -EOPNOTSUPP;
-
 	mutex_lock(&priv->reg_mutex);
 
 	switch (qopt->command) {
 	case TC_ETS_REPLACE:
+		/* At the root, or below the TBF qdisc that limits the port.
+		 * The removal is not checked: the TBF qdisc is gone by the
+		 * time its child is destroyed along with it.
+		 */
+		if (qopt->parent != TC_H_ROOT &&
+		    (!priv->tbf_handle[port] ||
+		     TC_H_MAJ(qopt->parent) != priv->tbf_handle[port])) {
+			ret = -EOPNOTSUPP;
+			break;
+		}
+
 		ret = mt7620_ets_replace(priv, port, &qopt->replace_params);
 		break;
 	case TC_ETS_DESTROY:

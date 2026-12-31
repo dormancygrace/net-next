@@ -210,6 +210,12 @@ enum mt7530_vlan_cmd {
 	 */
 	MT7530_VTCR_RD_VID = 0,
 	MT7530_VTCR_WR_VID = 1,
+	/* Write the ACL pattern, rule mask or rule action with the given
+	 * index from the VAWD registers.
+	 */
+	MT7530_VTCR_WR_ACL_PATTERN = 5,
+	MT7530_VTCR_WR_ACL_MASK = 9,
+	MT7530_VTCR_WR_ACL_ACTION = 11,
 };
 
 /* Register for setup vlan and acl write data */
@@ -239,6 +245,38 @@ enum mt7530_fid {
 /* Egress Tag Control */
 #define  ETAG_CTRL_P(p, x)		(((x) & 0x3) << ((p) << 1))
 #define  ETAG_CTRL_P_MASK(p)		ETAG_CTRL_P(p, 3)
+
+/* ACL pattern: a 16-bit word of the frame compared under a bit mask. A set
+ * mask bit means that the frame bit must equal the pattern bit.
+ */
+#define  ACL_PAT_MASK_MASK		GENMASK(31, 16)
+#define  ACL_PAT_MASK(x)		FIELD_PREP(ACL_PAT_MASK_MASK, x)
+#define  ACL_PAT_VALUE_MASK		GENMASK(15, 0)
+#define  ACL_PAT_VALUE(x)		FIELD_PREP(ACL_PAT_VALUE_MASK, x)
+/* VAWD2 of an ACL pattern */
+#define  ACL_PAT_EN			BIT(19)
+#define  ACL_PAT_BASE_MASK		GENMASK(18, 16)
+#define  ACL_PAT_BASE(x)		FIELD_PREP(ACL_PAT_BASE_MASK, x)
+#define  ACL_PAT_PORTS_MASK		GENMASK(15, 8)
+#define  ACL_PAT_PORTS(x)		FIELD_PREP(ACL_PAT_PORTS_MASK, x)
+#define  ACL_PAT_WORD_MASK		GENMASK(7, 1)
+#define  ACL_PAT_WORD(x)		FIELD_PREP(ACL_PAT_WORD_MASK, x)
+
+/* Header that the word offset of an ACL pattern counts from */
+enum mt7530_acl_base {
+	MT7530_ACL_BASE_MAC = 0,
+	MT7530_ACL_BASE_IP = 2,
+	MT7530_ACL_BASE_L4 = 4,
+};
+
+/* VAWD1 of an ACL rule action. The forwarding decision takes the values of
+ * enum mt753x_to_cpu_fw.
+ */
+#define  ACL_ACT_PORT_FW_MASK		GENMASK(2, 0)
+#define  ACL_ACT_PORT_FW(x)		FIELD_PREP(ACL_ACT_PORT_FW_MASK, x)
+
+#define MT7530_ACL_NUM_PATTERNS		64
+#define MT7530_ACL_NUM_RULES		32
 
 enum mt7530_vlan_egress_attr {
 	MT7530_VLAN_EGRESS_UNTAG = 0,
@@ -286,6 +324,7 @@ enum mt7530_stp_state {
 
 /* Register for port control */
 #define MT7530_PCR_P(x)			(0x2004 + ((x) * 0x100))
+#define  PORT_ACL_EN			BIT(10)
 #define  PORT_TX_MIR			BIT(9)
 #define  PORT_RX_MIR			BIT(8)
 #define  PCR_PORT_VLAN_MASK		GENMASK(1, 0)
@@ -875,6 +914,7 @@ struct mt753x_pcs {
  * @lpi_capabilities:	Speeds with supported transmit LPI
  * @pcs_ops:		Holding the pointer to the MAC PCS operations structure
  * @setup_tc:		Optional hardware traffic control operations
+ * @has_acl:		The ACL tables follow the MT7530 layout and are usable
  * @vlan_find:		Find a mapping or an unused slot for a new VID
  * @vlan_map:		Program a VID or retire a slot after its last user
  * @stats_ops:		Counter layout, readout and polling operations
@@ -901,6 +941,7 @@ struct mt753x_info {
 	u8 cpu_vlan_egress;
 	const char *reset_name;
 	unsigned int num_mib_counters;
+	bool has_acl;
 
 	const struct mt7530_stats_ops *stats_ops;
 	const struct phylink_mac_ops *phylink_mac_ops;
@@ -927,6 +968,49 @@ struct mt753x_info {
 	void (*mac_port_config)(struct dsa_switch *ds, int port,
 				unsigned int mode,
 				phy_interface_t interface);
+};
+
+/* Longest flower match: both MAC addresses, the IP version, the protocol,
+ * both IPv6 addresses and both L4 ports.
+ */
+#define MT7530_ACL_RULE_PATTERNS	26
+
+struct mt7530_acl_pattern {
+	u16 value;
+	u16 mask;
+	u8 base;
+	u8 word;
+	u8 index;
+};
+
+/* struct mt7530_acl_rule - An offloaded flower filter
+ * @cookie:	Identifier of the filter in the tc core
+ * @prio:	Priority of the filter, lower values are matched first
+ * @port:	Ingress port
+ * @fw:		Forwarding decision, from enum mt753x_to_cpu_fw
+ * @num_patterns: Number of entries used in @patterns
+ * @patterns:	Frame words that must all match
+ */
+struct mt7530_acl_rule {
+	unsigned long cookie;
+	u32 prio;
+	u8 port;
+	u8 fw;
+	u8 num_patterns;
+	struct mt7530_acl_pattern patterns[MT7530_ACL_RULE_PATTERNS];
+};
+
+/* struct mt7530_acl - Software view of the ACL tables
+ * @rules:	Offloaded filters in hardware order, without gaps
+ * @num_rules:	Number of entries used in @rules
+ * @patterns:	Pattern table entries in use
+ * @port_rules:	Number of filters per ingress port
+ */
+struct mt7530_acl {
+	struct mt7530_acl_rule *rules[MT7530_ACL_NUM_RULES];
+	unsigned int num_rules;
+	DECLARE_BITMAP(patterns, MT7530_ACL_NUM_PATTERNS);
+	u8 port_rules[MT7530_NUM_PORTS];
 };
 
 /* struct mt7530_priv -	This is the main data structure for holding the state
@@ -959,6 +1043,7 @@ struct mt753x_info {
  * @mib_ports:		MT7620 user ports with active counters
  * @mib_port_intervals:	MT7620 CPU polls since the last full-port sample
  * @sysc:		System controller containing the integrated switch mode
+ * @acl:		Offloaded flower filters and the table entries they use
  */
 struct mt7530_priv {
 	struct device		*dev;
@@ -992,6 +1077,7 @@ struct mt7530_priv {
 	unsigned long mib_ports;
 	u8 mib_port_intervals;
 	struct regmap *sysc;
+	struct mt7530_acl acl;
 };
 
 struct mt7530_hw_vlan_entry {

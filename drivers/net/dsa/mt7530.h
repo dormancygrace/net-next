@@ -264,9 +264,13 @@ enum mt7530_fid {
 
 /* Header that the word offset of an ACL pattern counts from */
 enum mt7530_acl_base {
+	/* MAC header, including the VLAN tags and the EtherType */
 	MT7530_ACL_BASE_MAC = 0,
+	/* IPv4 header */
 	MT7530_ACL_BASE_IP = 2,
+	/* TCP or UDP header */
 	MT7530_ACL_BASE_L4 = 4,
+	MT7530_ACL_BASE_IPV6 = 6,
 };
 
 /* VAWD1 of an ACL rule action. The forwarding decision takes the values of

@@ -4424,8 +4424,9 @@ static int mt7530_acl_parse_match(struct flow_rule *fr,
 		return -EOPNOTSUPP;
 	}
 
-	/* The switch finds the IP header behind VLAN tags by itself, so IP is
-	 * recognized by the version field instead of the EtherType.
+	/* The MAC header patterns count VLAN tags in, so the EtherType is
+	 * only found in untagged frames. The switch locates the IP headers
+	 * by itself, so recognize IP by the version field instead.
 	 */
 	switch (n_proto) {
 	case 0:
@@ -4437,9 +4438,10 @@ static int mt7530_acl_parse_match(struct flow_rule *fr,
 					 0x00ff);
 		break;
 	case ETH_P_IPV6:
-		mt7530_acl_match(rule, MT7530_ACL_BASE_IP, 0, 0x6000, 0xf000);
+		mt7530_acl_match(rule, MT7530_ACL_BASE_IPV6, 0, 0x6000,
+				 0xf000);
 		if (ip_proto)
-			mt7530_acl_match(rule, MT7530_ACL_BASE_IP, 3,
+			mt7530_acl_match(rule, MT7530_ACL_BASE_IPV6, 3,
 					 ip_proto << 8, 0xff00);
 		break;
 	default:
@@ -4475,10 +4477,10 @@ static int mt7530_acl_parse_match(struct flow_rule *fr,
 		}
 
 		flow_rule_match_ipv6_addrs(fr, &match);
-		mt7530_acl_match_field(rule, MT7530_ACL_BASE_IP, 4,
+		mt7530_acl_match_field(rule, MT7530_ACL_BASE_IPV6, 4,
 				       &match.key->src, &match.mask->src,
 				       sizeof(match.key->src));
-		mt7530_acl_match_field(rule, MT7530_ACL_BASE_IP, 12,
+		mt7530_acl_match_field(rule, MT7530_ACL_BASE_IPV6, 12,
 				       &match.key->dst, &match.mask->dst,
 				       sizeof(match.key->dst));
 	}

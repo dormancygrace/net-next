@@ -4785,7 +4785,8 @@ static int mt7620_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
 		}
 
 		/* Count the preamble and the gap as the other chips do. */
-		regmap_update_bits(priv->regmap, MT7620_GERLCR, EGR_BC_MASK,
+		regmap_update_bits(priv->regmap, MT7620_GERLCR,
+				   MT7620_BC_SUBTRACT | EGR_BC_MASK,
 				   EGR_BC_CRC_IPG_PREAMBLE);
 
 		priv->ports[port].tbf_handle = qopt->handle;
@@ -4834,7 +4835,8 @@ static int mt753x_port_policer_add(struct dsa_switch *ds, int port,
 
 	/* Count the preamble and the gap as the egress limit does. */
 	if (ops->girlcr)
-		regmap_update_bits(priv->regmap, ops->girlcr, EGR_BC_MASK,
+		regmap_update_bits(priv->regmap, ops->girlcr,
+				   MT7620_BC_SUBTRACT | EGR_BC_MASK,
 				   EGR_BC_CRC_IPG_PREAMBLE);
 
 	return regmap_write(priv->regmap, ops->irlcr + port * 0x100,

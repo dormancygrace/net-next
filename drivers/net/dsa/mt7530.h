@@ -346,6 +346,7 @@ enum mt7530_vlan_egress_attr {
 #define MT753X_GERLCR			0x10e0
 #define MT7620_GERLCR			0x1f80
 #define MT7620_GIRLCR			0x1ff0
+#define  MT7620_BC_SUBTRACT		BIT(8)	/* take the bytes off instead */
 #define  EGR_BC_MASK			GENMASK(7, 0)
 #define  EGR_BC_CRC			0x4	/* crc */
 #define  EGR_BC_CRC_IPG_PREAMBLE	0x18	/* crc + ipg + preamble */
